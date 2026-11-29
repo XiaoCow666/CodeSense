@@ -1,0 +1,370 @@
+name: Auto Review, Merge and Deploy Collaborator PRs
+
+on:
+  workflow_run:
+    workflows: ["Test CodeSense"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: codesense-production
+  cancel-in-progress: false
+
+jobs:
+  review-and-merge:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      merged: ${{ steps.process.outputs.merged }}
+      merged_sha: ${{ steps.process.outputs.merged_sha }}
+      pr_number: ${{ steps.process.outputs.pr_number }}
+      pr_author: ${{ steps.process.outputs.pr_author }}
+    steps:
+      - name: Automatically review and merge trusted collaborator PR
+        id: process
+        uses: actions/github-script@v7
+        env:
+          WORKFLOW_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WORKFLOW_URL: ${{ github.event.workflow_run.html_url }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const headSha = process.env.WORKFLOW_HEAD_SHA;
+            const conclusion = process.env.WORKFLOW_CONCLUSION;
+            const workflowUrl = process.env.WORKFLOW_URL;
+
+            core.setOutput("merged", "false");
+            core.setOutput("merged_sha", "");
+            core.setOutput("pr_number", "");
+            core.setOutput("pr_author", "");
+
+            const TRUSTED_AUTHORS = new Set(["XiaoCow666", "ggboyxkw666", "Swan1127"]);
+            const BLOCK_LABELS = new Set(["do-not-merge", "wip", "manual-review"]);
+
+            const openPrs = await github.paginate(github.rest.pulls.list, {
+              owner,
+              repo,
+              state: "open",
+              base: "main",
+              per_page: 50,
+            });
+
+            const candidates = openPrs.filter((p) => p.head && p.head.sha === headSha);
+            if (candidates.length === 0) {
+              core.info(`No open PR targeting main matches head SHA ${headSha}.`);
+              return;
+            }
+
+            const prSummary = candidates[0];
+            const prNumber = prSummary.number;
+            const author = prSummary.user?.login || "";
+            core.setOutput("pr_number", String(prNumber));
+            core.setOutput("pr_author", author);
+
+            if (!TRUSTED_AUTHORS.has(author)) {
+              core.info(`Skipping PR #${prNumber}: author ${author} is not in trusted collaborator allowlist.`);
+              return;
+            }
+
+            const permResp = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner,
+              repo,
+              username: author,
+            });
+            const perm = permResp.data.permission;
+            if (!["admin", "maintain", "write"].includes(perm)) {
+              core.info(`Skipping PR #${prNumber}: author ${author} permission is ${perm}.`);
+              return;
+            }
+
+            if (prSummary.draft) {
+              core.info(`Skipping PR #${prNumber}: PR is in draft state.`);
+              return;
+            }
+
+            const labels = (prSummary.labels || []).map((l) => String(l.name || "").toLowerCase());
+            if (labels.some((name) => BLOCK_LABELS.has(name))) {
+              core.info(`Skipping PR #${prNumber}: has opt-out label (${labels.join(", ")}).`);
+              return;
+            }
+
+            const commentOnPr = async (body) => {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: prNumber,
+                body,
+              });
+            };
+
+            if (conclusion !== "success") {
+              await commentOnPr(
+                `❌ **自动审查未通过**（commit \`${headSha.slice(0, 8)}\`）：\`Test CodeSense\` 运行结果为 \`${conclusion}\`，未自动合并。\n\n请查看 [测试日志](${workflowUrl}) 修复后重新推送。`
+              );
+              return;
+            }
+
+            // Inspect changed files for accidental secret / credential commits
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: prNumber,
+              per_page: 100,
+            });
+
+            const isForbiddenFile = (filename) => {
+              const lower = filename.toLowerCase();
+              const base = lower.split("/").pop();
+              if (base === ".env" || (base.startsWith(".env.") && ![".env.example", ".env.sample", ".env.template"].includes(base))) {
+                return true;
+              }
+              if (/\.(pem|key|p12|pfx)$/.test(lower)) {
+                return true;
+              }
+              if (/^(id_rsa|id_ed25519)(\.pub)?$/.test(base)) {
+                return true;
+              }
+              return false;
+            };
+
+            const forbiddenFiles = files.map((f) => f.filename).filter(isForbiddenFile);
+            if (forbiddenFiles.length > 0) {
+              await commentOnPr(
+                `⛔ **自动审查拦截**（commit \`${headSha.slice(0, 8)}\`）：检测到疑似敏感凭据文件，已阻止自动合并：\n- ${forbiddenFiles.map((f) => `\`${f}\``).join("\n- ")}\n\n请移除上述文件后重新推送。`
+              );
+              return;
+            }
+
+            // Check for active CHANGES_REQUESTED reviews or unresolved review threads
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              owner,
+              repo,
+              pull_number: prNumber,
+              per_page: 100,
+            });
+            const latestReviewByUser = new Map();
+            for (const r of reviews) {
+              if (!r.user || !["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) {
+                continue;
+              }
+              latestReviewByUser.set(r.user.login, r.state);
+            }
+            const blockers = [...latestReviewByUser.entries()]
+              .filter(([, state]) => state === "CHANGES_REQUESTED")
+              .map(([user]) => user);
+            if (blockers.length > 0) {
+              await commentOnPr(
+                `⏸️ **暂不自动合并**：存在未解除的 \`CHANGES_REQUESTED\` 审查（${blockers.join(", ")}）。`
+              );
+              return;
+            }
+
+            const threadQuery = await github.graphql(
+              `query($owner:String!, $repo:String!, $number:Int!) {
+                repository(owner:$owner, name:$repo) {
+                  pullRequest(number:$number) {
+                    reviewThreads(first:50) {
+                      nodes { isResolved }
+                    }
+                  }
+                }
+              }`,
+              { owner, repo, number: prNumber }
+            );
+            const unresolvedCount = (threadQuery.repository.pullRequest.reviewThreads.nodes || [])
+              .filter((t) => !t.isResolved).length;
+            if (unresolvedCount > 0) {
+              await commentOnPr(
+                `⏸️ **暂不自动合并**：当前仍有 ${unresolvedCount} 个未解决的审查对话（unresolved review threads）。解决后将自动合并。`
+              );
+              return;
+            }
+
+            // Wait briefly for GitHub to compute PR mergeability
+            let pr = null;
+            for (let attempt = 0; attempt < 5; attempt++) {
+              const resp = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+              pr = resp.data;
+              if (pr.mergeable !== null && pr.mergeable_state !== "unknown") {
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 3000));
+            }
+
+            if (pr.head.sha !== headSha) {
+              core.info(`PR #${prNumber} received a newer commit (${pr.head.sha}); skipping stale run for ${headSha}.`);
+              return;
+            }
+
+            if (pr.mergeable_state === "dirty" || pr.mergeable === false) {
+              await commentOnPr(
+                `⚠️ **存在合并冲突**：PR #${prNumber} 无法自动合并到 \`main\`，请解决冲突后重新推送。`
+              );
+              return;
+            }
+
+            if (pr.mergeable_state === "behind") {
+              try {
+                await github.rest.pulls.updateBranch({
+                  owner,
+                  repo,
+                  pull_number: prNumber,
+                  expected_head_sha: headSha,
+                });
+                await commentOnPr(
+                  `🔄 分支落后于 \`main\`，已自动同步最新 \`main\`。待 \`Test CodeSense\` 重新跑通后将自动合并并部署到生产服务器。`
+                );
+              } catch (err) {
+                await commentOnPr(
+                  `⚠️ 分支落后于 \`main\`，且无法自动更新（通常是 Fork 分支未勾选 "Allow edits by maintainers"）。请在 PR 页面点击 **Update branch**，\`Test CodeSense\` 通过后将自动合并并部署。`
+                );
+              }
+              return;
+            }
+
+            // Merge the verified PR into main
+            await commentOnPr(
+              `✅ **自动审查通过**（commit \`${headSha.slice(0, 8)}\`）：\n- 协作者权限已验证：\`${author}\`（\`${perm}\`）\n- 自动化测试：[\`Test CodeSense\` 已通过](${workflowUrl})\n- 安全检查：变更 ${files.length} 个文件，未发现敏感凭据文件或未解决阻塞\n\n正在自动合并到 \`main\` 并触发生产服务器部署...`
+            );
+
+            const mergeRes = await github.rest.pulls.merge({
+              owner,
+              repo,
+              pull_number: prNumber,
+              sha: headSha,
+              merge_method: "merge",
+            });
+
+            core.info(`Merged PR #${prNumber} into main as ${mergeRes.data.sha}.`);
+            core.setOutput("merged", "true");
+            core.setOutput("merged_sha", mergeRes.data.sha);
+
+  verify-merged-main:
+    needs: review-and-merge
+    if: needs.review-and-merge.outputs.merged == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Checkout merged main commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.review-and-merge.outputs.merged_sha }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install test dependencies
+        run: python -m pip install -r requirements.txt -r requirements-test.txt
+
+      - name: Smoke test deployment UID transitions
+        run: sudo -n bash ops/codesense-deployment-uid-smoke-test.sh
+
+      - name: Run full test suite on merged main commit
+        env:
+          FLASK_CONFIG: testing
+          TEST_DATABASE_URL: "sqlite:///:memory:"
+        run: python -m pytest tests -q
+
+      - name: Notify PR if post-merge verification failed
+        if: failure()
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ needs.review-and-merge.outputs.pr_number }}
+          MERGED_SHA: ${{ needs.review-and-merge.outputs.merged_sha }}
+        with:
+          script: |
+            const prNumber = Number(process.env.PR_NUMBER);
+            const sha = (process.env.MERGED_SHA || "").slice(0, 8);
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body: `❌ 合并提交 \`${sha}\` 在 \`main\` 上复测失败，**已中止生产部署**。请查看 [运行日志](${runUrl})。`,
+            });
+
+  deploy-merged-main:
+    needs: [review-and-merge, verify-merged-main]
+    if: needs.review-and-merge.outputs.merged == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: production
+      url: https://saucodesense.com
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Configure pinned SSH identity
+        env:
+          PRIVATE_KEY: ${{ secrets.ECS_SSH_PRIVATE_KEY }}
+          KNOWN_HOSTS: ${{ secrets.ECS_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          install -d -m 0700 "$HOME/.ssh"
+          printf '%s\n' "$PRIVATE_KEY" > "$HOME/.ssh/codesense_deploy"
+          printf '%s\n' "$KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 0600 "$HOME/.ssh/codesense_deploy" "$HOME/.ssh/known_hosts"
+
+      - name: Deploy the verified merged main commit
+        env:
+          TARGET_SHA: ${{ needs.review-and-merge.outputs.merged_sha }}
+          ECS_SSH_HOST: ${{ vars.ECS_SSH_HOST }}
+          ECS_SSH_PORT: ${{ vars.ECS_SSH_PORT }}
+          ECS_SSH_USER: ${{ vars.ECS_SSH_USER }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$ECS_SSH_PORT" =~ ^[0-9]{1,5}$ ]]
+          (( ECS_SSH_PORT > 0 && ECS_SSH_PORT < 65536 ))
+          [[ "$ECS_SSH_USER" == "codesense-deploy" ]]
+          [[ "$ECS_SSH_HOST" =~ ^[A-Za-z0-9.-]+$ ]]
+          printf '%s\n' "$TARGET_SHA" | ssh -T \
+            -p "$ECS_SSH_PORT" \
+            -i "$HOME/.ssh/codesense_deploy" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o PreferredAuthentications=publickey \
+            -o PasswordAuthentication=no \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            -o ConnectTimeout=10 \
+            -o ConnectionAttempts=3 \
+            "$ECS_SSH_USER@$ECS_SSH_HOST"
+
+      - name: Notify PR of deployment result
+        if: always()
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ needs.review-and-merge.outputs.pr_number }}
+          MERGED_SHA: ${{ needs.review-and-merge.outputs.merged_sha }}
+          JOB_STATUS: ${{ job.status }}
+        with:
+          script: |
+            const prNumber = Number(process.env.PR_NUMBER);
+            const sha = (process.env.MERGED_SHA || "").slice(0, 8);
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const ok = process.env.JOB_STATUS === "success";
+            const body = ok
+              ? `🚀 **生产部署完成**！\n\n合并提交 \`${sha}\` 已自动完成：\n- 部署前 MySQL 生产数据库备份与校验\n- 代码更新、依赖同步、数据库维护与服务重启\n- \`/healthz\` 与 \`/readyz\` 健康检查通过\n\n可直接前往 https://saucodesense.com 测试（[部署日志](${runUrl})）。`
+              : `❌ **自动部署失败**（提交 \`${sha}\`），请查看 [部署日志](${runUrl})。`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body,
+            });

@@ -30,3 +30,28 @@ def test_deploy_uid_smoke_test_runs_the_shared_runtime_as_root():
 
     assert smoke_test.exists()
     assert "sudo -n bash ops/codesense-deployment-uid-smoke-test.sh" in workflow
+
+
+def test_wrapper_avoids_readonly_local_collision_and_sets_app_cwd():
+    wrapper = (REPO_ROOT / "ops" / "codesense-github-deploy.sh").read_text(
+        encoding="utf-8"
+    )
+
+    for colliding_name in ("app_dir", "deploy_user", "app_user", "runtime_python"):
+        assert f"readonly {colliding_name}=" not in wrapper
+
+    assert 'cd "$cfg_app_dir"' in wrapper
+
+
+def test_auto_review_and_deploy_workflow_enforces_trusted_collaborators():
+    workflow = (
+        REPO_ROOT / ".github" / "workflows" / "auto-review-and-deploy.yml"
+    ).read_text(encoding="utf-8")
+
+    assert 'workflows: ["Test CodeSense"]' in workflow
+    assert "XiaoCow666" in workflow
+    assert "ggboyxkw666" in workflow
+    assert "Swan1127" in workflow
+    assert "getCollaboratorPermissionLevel" in workflow
+    assert "group: codesense-production" in workflow
+    assert "name: production" in workflow
