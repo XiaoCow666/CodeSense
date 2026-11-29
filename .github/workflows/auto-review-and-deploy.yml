@@ -4,6 +4,8 @@ on:
   workflow_run:
     workflows: ["Test CodeSense"]
     types: [completed]
+  issue_comment:
+    types: [created]
 
 permissions: {}
 
@@ -13,116 +15,59 @@ concurrency:
 
 jobs:
   review-and-merge:
-    if: github.event.workflow_run.event == 'pull_request'
+    if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.user.login == 'XiaoCow666')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
       issues: write
+      checks: read
     outputs:
       merged: ${{ steps.process.outputs.merged }}
       merged_sha: ${{ steps.process.outputs.merged_sha }}
       pr_number: ${{ steps.process.outputs.pr_number }}
       pr_author: ${{ steps.process.outputs.pr_author }}
     steps:
-      - name: Automatically review and merge trusted collaborator PR
+      - name: Automatically review, enforce HITL gate, and merge PR
         id: process
         uses: actions/github-script@v7
         env:
+          EVENT_NAME: ${{ github.event_name }}
           WORKFLOW_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           WORKFLOW_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           WORKFLOW_URL: ${{ github.event.workflow_run.html_url }}
+          COMMENT_PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          REQUIRE_OWNER_HITL: ${{ vars.AUTO_MERGE_REQUIRE_OWNER_APPROVAL || 'false' }}
         with:
           script: |
             const { owner, repo } = context.repo;
-            const headSha = process.env.WORKFLOW_HEAD_SHA;
-            const conclusion = process.env.WORKFLOW_CONCLUSION;
-            const workflowUrl = process.env.WORKFLOW_URL;
+            const eventName = process.env.EVENT_NAME;
 
             core.setOutput("merged", "false");
             core.setOutput("merged_sha", "");
             core.setOutput("pr_number", "");
             core.setOutput("pr_author", "");
 
-            const TRUSTED_AUTHORS = new Set(["XiaoCow666", "ggboyxkw666", "Swan1127"]);
-            const BLOCK_LABELS = new Set(["do-not-merge", "wip", "manual-review"]);
-
-            const openPrs = await github.paginate(github.rest.pulls.list, {
-              owner,
-              repo,
-              state: "open",
-              base: "main",
-              per_page: 50,
-            });
-
-            const candidates = openPrs.filter((p) => p.head && p.head.sha === headSha);
-            if (candidates.length === 0) {
-              core.info(`No open PR targeting main matches head SHA ${headSha}.`);
-              return;
-            }
-
-            const prSummary = candidates[0];
-            const prNumber = prSummary.number;
-            const author = prSummary.user?.login || "";
-            core.setOutput("pr_number", String(prNumber));
-            core.setOutput("pr_author", author);
-
-            if (!TRUSTED_AUTHORS.has(author)) {
-              core.info(`Skipping PR #${prNumber}: author ${author} is not in trusted collaborator allowlist.`);
-              return;
-            }
-
-            const permResp = await github.rest.repos.getCollaboratorPermissionLevel({
-              owner,
-              repo,
-              username: author,
-            });
-            const perm = permResp.data.permission;
-            if (!["admin", "maintain", "write"].includes(perm)) {
-              core.info(`Skipping PR #${prNumber}: author ${author} permission is ${perm}.`);
-              return;
-            }
-
-            if (prSummary.draft) {
-              core.info(`Skipping PR #${prNumber}: PR is in draft state.`);
-              return;
-            }
-
-            const labels = (prSummary.labels || []).map((l) => String(l.name || "").toLowerCase());
-            if (labels.some((name) => BLOCK_LABELS.has(name))) {
-              core.info(`Skipping PR #${prNumber}: has opt-out label (${labels.join(", ")}).`);
-              return;
-            }
-
-            const commentOnPr = async (body) => {
-              await github.rest.issues.createComment({
-                owner,
-                repo,
-                issue_number: prNumber,
-                body,
-              });
-            };
-
-            if (conclusion !== "success") {
-              await commentOnPr(
-                `❌ **自动审查未通过**（commit \`${headSha.slice(0, 8)}\`）：\`Test CodeSense\` 运行结果为 \`${conclusion}\`，未自动合并。\n\n请查看 [测试日志](${workflowUrl}) 修复后重新推送。`
-              );
-              return;
-            }
-
-            // Inspect changed files for accidental secret / credential commits
-            const files = await github.paginate(github.rest.pulls.listFiles, {
-              owner,
-              repo,
-              pull_number: prNumber,
-              per_page: 100,
-            });
+            const OWNER_LOGIN = "XiaoCow666";
+            // Strictly ONLY these two collaborators may auto-pass without owner HITL on normal PRs
+            const AUTO_PASS_COLLABORATORS = new Set(["ggboyxkw666", "Swan1127"]);
+            const TRUSTED_COMMIT_ACTORS = new Set(["XiaoCow666", "ggboyxkw666", "Swan1127", "web-flow"]);
+            const OPT_OUT_LABELS = new Set(["do-not-merge", "wip", "manual-review"]);
+            const HITL_FORCE_LABEL = "hitl-required";
+            const HITL_WAIT_LABEL = "needs-owner-approval";
 
             const isForbiddenFile = (filename) => {
               const lower = filename.toLowerCase();
               const base = lower.split("/").pop();
-              if (base === ".env" || (base.startsWith(".env.") && ![".env.example", ".env.sample", ".env.template"].includes(base))) {
+              if (
+                base === ".env" ||
+                (base.startsWith(".env.") && ![".env.example", ".env.sample", ".env.template"].includes(base))
+              ) {
                 return true;
               }
               if (/\.(pem|key|p12|pfx)$/.test(lower)) {
@@ -134,15 +79,209 @@ jobs:
               return false;
             };
 
+            const isHighRiskPath = (filename) => {
+              const norm = filename.replace(/^\/+/, "");
+              if (norm.startsWith(".github/") || norm.startsWith("ops/")) {
+                return true;
+              }
+              return [
+                "deploy.sh",
+                "codesense.service",
+                "codesense-ability-worker.service",
+                "codesense-submission-worker.service",
+                "gunicorn_config.py",
+                "database_maintenance.py",
+                "requirements.txt",
+              ].includes(norm);
+            };
+
+            let prSummary = null;
+            let headSha = "";
+            let testUrl = "";
+            let ownerCommandApproved = false;
+
+            if (eventName === "issue_comment") {
+              const commentBody = (process.env.COMMENT_BODY || "").trim();
+              const commentAuthor = process.env.COMMENT_AUTHOR || "";
+              if (commentAuthor !== OWNER_LOGIN || !/^\/approve-merge(\s|$)/i.test(commentBody)) {
+                core.info("Ignoring comment that is not an owner /approve-merge command.");
+                return;
+              }
+              const prNumber = Number(process.env.COMMENT_PR_NUMBER);
+              const prResp = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+              prSummary = prResp.data;
+              if (prSummary.state !== "open" || prSummary.base.ref !== "main") {
+                core.info(`PR #${prNumber} is not an open PR targeting main.`);
+                return;
+              }
+              headSha = prSummary.head.sha;
+              ownerCommandApproved = true;
+
+              // Verify required "test" check passed on the EXACT current head SHA
+              const checks = await github.rest.checks.listForRef({
+                owner,
+                repo,
+                ref: headSha,
+                check_name: "test",
+              });
+              const passingTest = (checks.data.check_runs || []).find(
+                (cr) => cr.status === "completed" && cr.conclusion === "success"
+              );
+              if (!passingTest) {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: prNumber,
+                  body: `⏸️ 收到 @${OWNER_LOGIN} 的 \`/approve-merge\` 指令，但当前提交 \`${headSha.slice(0, 8)}\` 的 \`test\` 检查尚未通过。请等待测试变绿后再次评论 \`/approve-merge\`。`,
+                });
+                return;
+              }
+              testUrl = passingTest.html_url || "";
+            } else {
+              headSha = process.env.WORKFLOW_HEAD_SHA || "";
+              testUrl = process.env.WORKFLOW_URL || "";
+              const openPrs = await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: "open",
+                base: "main",
+                per_page: 50,
+              });
+              const candidates = openPrs.filter((p) => p.head && p.head.sha === headSha);
+              if (candidates.length === 0) {
+                core.info(`No open PR targeting main matches head SHA ${headSha}.`);
+                return;
+              }
+              prSummary = candidates[0];
+            }
+
+            const prNumber = prSummary.number;
+            const author = prSummary.user?.login || "";
+            core.setOutput("pr_number", String(prNumber));
+            core.setOutput("pr_author", author);
+
+            const commentOnPr = async (body) => {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: prNumber,
+                body,
+              });
+            };
+
+            const ensureHitlLabel = async () => {
+              try {
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: prNumber,
+                  labels: [HITL_WAIT_LABEL],
+                });
+              } catch (err) {
+                core.info(`Could not add ${HITL_WAIT_LABEL} label: ${err.message}`);
+              }
+            };
+
+            const clearHitlLabel = async () => {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner,
+                  repo,
+                  issue_number: prNumber,
+                  name: HITL_WAIT_LABEL,
+                });
+              } catch (_) {
+                // Label not present
+              }
+            };
+
+            if (prSummary.draft) {
+              core.info(`Skipping PR #${prNumber}: PR is in draft state.`);
+              return;
+            }
+
+            const labels = (prSummary.labels || []).map((l) => String(l.name || "").toLowerCase());
+            if (!ownerCommandApproved && labels.some((name) => OPT_OUT_LABELS.has(name))) {
+              core.info(`Skipping PR #${prNumber}: has opt-out label (${labels.join(", ")}).`);
+              return;
+            }
+
+            if (eventName === "workflow_run" && process.env.WORKFLOW_CONCLUSION !== "success") {
+              if (AUTO_PASS_COLLABORATORS.has(author)) {
+                await commentOnPr(
+                  `❌ **自动审查未通过**（commit \`${headSha.slice(0, 8)}\`）：\`Test CodeSense\` 运行结果为 \`${process.env.WORKFLOW_CONCLUSION}\`，未自动合并。\n\n请查看 [测试日志](${testUrl}) 修复后重新推送。`
+                );
+              }
+              return;
+            }
+
+            // 1. Inspect changed files (hard-block secret leaks, detect high-risk HITL paths)
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: prNumber,
+              per_page: 100,
+            });
+
             const forbiddenFiles = files.map((f) => f.filename).filter(isForbiddenFile);
             if (forbiddenFiles.length > 0) {
               await commentOnPr(
-                `⛔ **自动审查拦截**（commit \`${headSha.slice(0, 8)}\`）：检测到疑似敏感凭据文件，已阻止自动合并：\n- ${forbiddenFiles.map((f) => `\`${f}\``).join("\n- ")}\n\n请移除上述文件后重新推送。`
+                `⛔ **自动审查拦截**（commit \`${headSha.slice(0, 8)}\`）：检测到疑似敏感凭据文件，已禁止合并：\n- ${forbiddenFiles.map((f) => `\`${f}\``).join("\n- ")}\n\n请移除上述文件后重新推送。`
               );
               return;
             }
 
-            // Check for active CHANGES_REQUESTED reviews or unresolved review threads
+            const highRiskFiles = files.map((f) => f.filename).filter(isHighRiskPath);
+
+            // 2. Check collaborator identity & commit provenance
+            let isTrustedTwoCollaborator = false;
+            let authorPerm = "none";
+            if (AUTO_PASS_COLLABORATORS.has(author)) {
+              const permResp = await github.rest.repos.getCollaboratorPermissionLevel({
+                owner,
+                repo,
+                username: author,
+              });
+              authorPerm = permResp.data.permission;
+              if (["admin", "maintain", "write"].includes(authorPerm)) {
+                isTrustedTwoCollaborator = true;
+              }
+            }
+
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              owner,
+              repo,
+              pull_number: prNumber,
+              per_page: 100,
+            });
+            const untrustedCommits = [];
+            for (const c of commits) {
+              const aLogin = c.author?.login || "";
+              const cLogin = c.committer?.login || "";
+              if ((aLogin && !TRUSTED_COMMIT_ACTORS.has(aLogin)) || (cLogin && !TRUSTED_COMMIT_ACTORS.has(cLogin))) {
+                untrustedCommits.push(`${c.sha.slice(0, 8)} (author=${aLogin || "unlinked"}, committer=${cLogin || "unlinked"})`);
+              }
+            }
+
+            // 3. Determine whether Human-in-the-Loop (@XiaoCow666) approval is required
+            const hitlReasons = [];
+            if (String(process.env.REQUIRE_OWNER_HITL).toLowerCase() === "true") {
+              hitlReasons.push("已开启全局人工审批开关（`AUTO_MERGE_REQUIRE_OWNER_APPROVAL=true`）");
+            }
+            if (!isTrustedTwoCollaborator) {
+              hitlReasons.push(`PR 作者 \`${author}\` 不在双协作者自动通过白名单（仅允许 \`ggboyxkw666\`、\`Swan1127\` 免审自动合）`);
+            }
+            if (highRiskFiles.length > 0) {
+              hitlReasons.push(`触及高风险/受保护路径：${highRiskFiles.map((f) => `\`${f}\``).join(", ")}`);
+            }
+            if (untrustedCommits.length > 0) {
+              hitlReasons.push(`包含非白名单账号提交：${untrustedCommits.slice(0, 5).join(", ")}`);
+            }
+            if (labels.includes(HITL_FORCE_LABEL)) {
+              hitlReasons.push(`PR 带有 \`${HITL_FORCE_LABEL}\` 标签`);
+            }
+
+            // 4. Inspect existing reviews and unresolved review threads
             const reviews = await github.paginate(github.rest.pulls.listReviews, {
               owner,
               repo,
@@ -150,12 +289,21 @@ jobs:
               per_page: 100,
             });
             const latestReviewByUser = new Map();
+            let ownerApprovedCurrentSha = false;
             for (const r of reviews) {
-              if (!r.user || !["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) {
-                continue;
+              if (!r.user) continue;
+              if (["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) {
+                latestReviewByUser.set(r.user.login, r.state);
               }
-              latestReviewByUser.set(r.user.login, r.state);
+              if (
+                r.user.login === OWNER_LOGIN &&
+                r.state === "APPROVED" &&
+                r.commit_id === headSha
+              ) {
+                ownerApprovedCurrentSha = true;
+              }
             }
+
             const blockers = [...latestReviewByUser.entries()]
               .filter(([, state]) => state === "CHANGES_REQUESTED")
               .map(([user]) => user);
@@ -182,12 +330,29 @@ jobs:
               .filter((t) => !t.isResolved).length;
             if (unresolvedCount > 0) {
               await commentOnPr(
-                `⏸️ **暂不自动合并**：当前仍有 ${unresolvedCount} 个未解决的审查对话（unresolved review threads）。解决后将自动合并。`
+                `⏸️ **暂不自动合并**：当前仍有 ${unresolvedCount} 个未解决的审查对话。解决后将恢复自动流程。`
               );
               return;
             }
 
-            // Wait briefly for GitHub to compute PR mergeability
+            // Enforce Human-in-the-Loop gate if triggered
+            const hitlSatisfied =
+              ownerApprovedCurrentSha ||
+              (ownerCommandApproved && (highRiskFiles.length === 0 || author === OWNER_LOGIN));
+
+            if (hitlReasons.length > 0 && !hitlSatisfied) {
+              await ensureHitlLabel();
+              const extraApproveHint =
+                highRiskFiles.length > 0 && !ownerApprovedCurrentSha
+                  ? "\n\n> 注意：此 PR 触及 `CODEOWNERS` 受保护路径，请先点击 **Files changed -> Review changes -> Approve**，再评论 `/approve-merge`。"
+                  : "";
+              await commentOnPr(
+                `🛡️ **需要人工确认（Human-in-the-Loop）** @${OWNER_LOGIN}\n\n此 PR 已通过 \`Test CodeSense\`（commit \`${headSha.slice(0, 8)}\`），但触发了安全防护规则，未自动合并：\n- ${hitlReasons.join("\n- ")}\n\n确认无误后，请 @${OWNER_LOGIN} 在本 PR 下评论 \`/approve-merge\`，系统将立即自动合并、复测并部署到生产服务器。${extraApproveHint}`
+              );
+              return;
+            }
+
+            // 5. Check PR mergeability
             let pr = null;
             for (let attempt = 0; attempt < 5; attempt++) {
               const resp = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
@@ -199,7 +364,7 @@ jobs:
             }
 
             if (pr.head.sha !== headSha) {
-              core.info(`PR #${prNumber} received a newer commit (${pr.head.sha}); skipping stale run for ${headSha}.`);
+              core.info(`PR #${prNumber} received a newer commit (${pr.head.sha}); skipping stale trigger for ${headSha}.`);
               return;
             }
 
@@ -219,32 +384,44 @@ jobs:
                   expected_head_sha: headSha,
                 });
                 await commentOnPr(
-                  `🔄 分支落后于 \`main\`，已自动同步最新 \`main\`。待 \`Test CodeSense\` 重新跑通后将自动合并并部署到生产服务器。`
+                  `🔄 分支落后于 \`main\`，已自动同步最新 \`main\`。待 \`Test CodeSense\` 重新跑通后将自动继续合并与部署。`
                 );
-              } catch (err) {
+              } catch (_) {
                 await commentOnPr(
-                  `⚠️ 分支落后于 \`main\`，且无法自动更新（通常是 Fork 分支未勾选 "Allow edits by maintainers"）。请在 PR 页面点击 **Update branch**，\`Test CodeSense\` 通过后将自动合并并部署。`
+                  `⚠️ 分支落后于 \`main\`，且无法自动更新（Fork 分支可能未勾选 "Allow edits by maintainers"）。请在 PR 页面点击 **Update branch**，测试通过后将自动继续。`
                 );
               }
               return;
             }
 
-            // Merge the verified PR into main
+            // 6. Merge the verified PR into main
+            const modeDesc =
+              hitlReasons.length > 0
+                ? `已通过 @${OWNER_LOGIN} 人工审批（Human-in-the-Loop）`
+                : `白名单协作者 \`${author}\`（\`${authorPerm}\`）普通业务 PR 自动放行`;
+
             await commentOnPr(
-              `✅ **自动审查通过**（commit \`${headSha.slice(0, 8)}\`）：\n- 协作者权限已验证：\`${author}\`（\`${perm}\`）\n- 自动化测试：[\`Test CodeSense\` 已通过](${workflowUrl})\n- 安全检查：变更 ${files.length} 个文件，未发现敏感凭据文件或未解决阻塞\n\n正在自动合并到 \`main\` 并触发生产服务器部署...`
+              `✅ **审查放行**（commit \`${headSha.slice(0, 8)}\`）：\n- 放行模式：${modeDesc}\n- 自动化测试：[\`Test CodeSense\` 已通过](${testUrl})\n- 安全检查：变更 ${files.length} 个文件，无敏感凭据文件或未解决阻塞\n\n正在自动合并到 \`main\` 并触发生产服务器部署...`
             );
 
-            const mergeRes = await github.rest.pulls.merge({
-              owner,
-              repo,
-              pull_number: prNumber,
-              sha: headSha,
-              merge_method: "merge",
-            });
-
-            core.info(`Merged PR #${prNumber} into main as ${mergeRes.data.sha}.`);
-            core.setOutput("merged", "true");
-            core.setOutput("merged_sha", mergeRes.data.sha);
+            try {
+              const mergeRes = await github.rest.pulls.merge({
+                owner,
+                repo,
+                pull_number: prNumber,
+                sha: headSha,
+                merge_method: "merge",
+              });
+              await clearHitlLabel();
+              core.info(`Merged PR #${prNumber} into main as ${mergeRes.data.sha}.`);
+              core.setOutput("merged", "true");
+              core.setOutput("merged_sha", mergeRes.data.sha);
+            } catch (err) {
+              await commentOnPr(
+                `⚠️ **自动合并被 GitHub 分支保护拦截**：\`${err.message}\`\n\n若涉及 \`CODEOWNERS\` 保护文件，请确认 @${OWNER_LOGIN} 已提交 GitHub **Approve** 审查，或直接由 @${OWNER_LOGIN} 点击 Merge 按钮（合并后将自动触发生产部署）。`
+              );
+              return;
+            }
 
   verify-merged-main:
     needs: review-and-merge
