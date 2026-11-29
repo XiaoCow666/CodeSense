@@ -1,0 +1,11 @@
+# High-risk CI/CD, deployment, database migration, and production dependency files
+# always require explicit repository owner (@XiaoCow666) review before merging to main.
+/.github/ @XiaoCow666
+/ops/ @XiaoCow666
+/deploy.sh @XiaoCow666
+/codesense.service @XiaoCow666
+/codesense-ability-worker.service @XiaoCow666
+/codesense-submission-worker.service @XiaoCow666
+/gunicorn_config.py @XiaoCow666
+/database_maintenance.py @XiaoCow666
+/requirements.txt @XiaoCow666

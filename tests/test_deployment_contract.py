@@ -47,11 +47,22 @@ def test_auto_review_and_deploy_workflow_enforces_trusted_collaborators():
     workflow = (
         REPO_ROOT / ".github" / "workflows" / "auto-review-and-deploy.yml"
     ).read_text(encoding="utf-8")
+    codeowners = (REPO_ROOT / ".github" / "CODEOWNERS").read_text(encoding="utf-8")
 
     assert 'workflows: ["Test CodeSense"]' in workflow
-    assert "XiaoCow666" in workflow
-    assert "ggboyxkw666" in workflow
-    assert "Swan1127" in workflow
+    assert 'AUTO_PASS_COLLABORATORS = new Set(["ggboyxkw666", "Swan1127"])' in workflow
+    assert 'OWNER_LOGIN = "XiaoCow666"' in workflow
     assert "getCollaboratorPermissionLevel" in workflow
+    assert "AUTO_MERGE_REQUIRE_OWNER_APPROVAL" in workflow
+    assert "/approve-merge" in workflow
+    assert "isHighRiskPath" in workflow
     assert "group: codesense-production" in workflow
     assert "name: production" in workflow
+
+    for protected_path in (
+        "/.github/ @XiaoCow666",
+        "/ops/ @XiaoCow666",
+        "/database_maintenance.py @XiaoCow666",
+        "/requirements.txt @XiaoCow666",
+    ):
+        assert protected_path in codeowners
