@@ -84,6 +84,52 @@ def test_everyday_input_output_pairs_do_not_count_as_programming_context():
     assert programming.valid_question is True
 
 
+def test_ambiguous_task_context_does_not_make_everyday_questions_relevant():
+    everyday_questions = [
+        ("为什么手机输入数据总是失败？", ["输入数据"]),
+        ("为什么手机输出结果这么模糊？", ["输出结果"]),
+        ("为什么最后一个图标是灰色的？", ["最后一个"]),
+    ]
+
+    assessments = [
+        assess_stage3_message(message, task_context=context)
+        for message, context in everyday_questions
+    ]
+    assignment_specific = assess_stage3_message(
+        "斐波那契为什么从零开始？",
+        task_context=["斐波那契"],
+    )
+    programming_pair = assess_stage3_message(
+        "为什么循环边界不能包含 n？",
+        task_context=["循环边界"],
+    )
+
+    assert all(item.valid_message is False for item in assessments)
+    assert all(item.valid_question is False for item in assessments)
+    assert assignment_specific.valid_question is True
+    assert programming_pair.valid_question is True
+
+
+def test_ambiguous_task_context_questions_do_not_complete_stage_three():
+    started = datetime(2026, 11, 30, 8, 0, 0)
+    messages = [
+        "为什么手机输入数据总是失败？",
+        "为什么表格输入数据后颜色改变？",
+        "为什么导航输入数据会卡住？",
+        "为什么收银机输入数据很慢？",
+    ]
+    events = [
+        _event(index, message, started + timedelta(minutes=index))
+        for index, message in enumerate(messages, start=1)
+    ]
+
+    summary = summarize_stage3_engagement(events, task_context=["输入数据"])
+
+    assert summary["effective_message_count"] == 0
+    assert summary["effective_question_count"] == 0
+    assert summary["questions_complete"] is False
+
+
 def test_question_relevance_must_be_in_the_question_fragment():
     unrelated = assess_stage3_message("数组。为什么电影结局会是这样？")
     english_period = assess_stage3_message(
@@ -364,6 +410,30 @@ def test_duplicate_detection_preserves_semantic_code_operators():
     assert all(item.valid_message is False for item in isolated_operator_variants)
     assert all(item.valid_question is False for item in isolated_operator_variants)
     assert all(item.reason == "duplicate" for item in isolated_operator_variants)
+
+
+def test_duplicate_detection_ignores_unrelated_trailing_expressions():
+    base = "为什么循环条件要写成 i 小于 n？"
+    variants = [
+        f"{base} a+b",
+        f"{base} a-b",
+        f"{base} a*b",
+        f"{base} a/b",
+    ]
+    previous_messages = []
+    assessments = []
+    for message in variants:
+        assessment = assess_stage3_message(
+            message,
+            previous_messages=previous_messages,
+        )
+        assessments.append(assessment)
+        previous_messages.append(message)
+
+    assert assessments[0].valid_question is True
+    assert all(item.valid_message is False for item in assessments[1:])
+    assert all(item.valid_question is False for item in assessments[1:])
+    assert all(item.reason == "duplicate" for item in assessments[1:])
 
 
 def test_summary_rejects_legacy_message_with_oversized_outer_whitespace():
