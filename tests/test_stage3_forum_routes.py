@@ -453,6 +453,108 @@ def test_isolated_operator_variants_do_not_complete_stage_three(
         ).count() == 0
 
 
+def test_trailing_expression_variants_do_not_complete_stage_three(
+    stage3_forum_context,
+):
+    app, _, session_id, _ = stage3_forum_context
+    started = datetime(2026, 11, 30, 8, 0, 0)
+    base_question = "为什么循环条件要写成 i 小于 n？"
+    messages = [
+        f"{base_question} a+b",
+        f"{base_question} a-b",
+        f"{base_question} a*b",
+        f"{base_question} a/b",
+    ]
+
+    with app.app_context():
+        session = db.session.get(ThinkingSession, session_id)
+        for index, message in enumerate(messages, start=1):
+            db.session.add(ThinkingStageLog(
+                session_id=session_id,
+                stage=3,
+                event_type="agent_user_message",
+                role="student",
+                content=message,
+                metadata_json=json.dumps({"request_id": f"trailing-expression-{index}"}),
+                created_at=started + timedelta(minutes=index),
+            ))
+        db.session.commit()
+
+        summary = thinking_routes._maybe_complete_stage3_from_engagement(
+            session,
+            "trailing-expression-4",
+        )
+        saved = db.session.get(ThinkingSession, session_id)
+
+        assert summary["effective_message_count"] == 1
+        assert summary["effective_question_count"] == 1
+        assert summary["questions_complete"] is False
+        assert saved.status == "in_progress"
+        assert saved.stage3_completed is False
+        assert ThinkingStageLog.query.filter_by(
+            session_id=session_id,
+            event_type="stage_pass",
+        ).count() == 0
+
+
+def test_ambiguous_preset_terms_do_not_complete_stage_three(
+    stage3_forum_context,
+):
+    app, _, session_id, assignment_id = stage3_forum_context
+    started = datetime(2026, 11, 30, 8, 0, 0)
+    messages = [
+        "为什么手机输入数据总是失败？",
+        "为什么表格输入数据后颜色改变？",
+        "为什么导航输入数据会卡住？",
+        "为什么收银机输入数据很慢？",
+    ]
+
+    with app.app_context():
+        preset = AssignmentThinkingPreset.query.filter_by(
+            assignment_id=assignment_id,
+        ).one()
+        preset.key_steps = json.dumps(["输入数据"], ensure_ascii=False)
+        session = db.session.get(ThinkingSession, session_id)
+        for index, message in enumerate(messages, start=1):
+            metadata = {
+                "request_id": f"ambiguous-preset-{index}",
+                "engagement_assessment": {
+                    "source": thinking_routes.ASSESSMENT_SOURCE,
+                    "version": thinking_routes.ASSESSMENT_VERSION - 1,
+                    "valid_message": True,
+                    "valid_question": True,
+                    "reason": "stale",
+                    "intent": "ask_teacher",
+                },
+            }
+            db.session.add(ThinkingStageLog(
+                session_id=session_id,
+                stage=3,
+                event_type="agent_user_message",
+                role="student",
+                content=message,
+                metadata_json=json.dumps(metadata, ensure_ascii=False),
+                created_at=started + timedelta(minutes=index),
+            ))
+        db.session.commit()
+
+        summary = thinking_routes._maybe_complete_stage3_from_engagement(
+            session,
+            "ambiguous-preset-4",
+        )
+        saved = db.session.get(ThinkingSession, session_id)
+
+        assert summary["effective_message_count"] == 0
+        assert summary["effective_question_count"] == 0
+        assert summary["questions_complete"] is False
+        assert saved.status == "in_progress"
+        assert saved.stage3_completed is False
+        assert ThinkingStageLog.query.filter_by(
+            session_id=session_id,
+            event_type="stage_pass",
+        ).count() == 0
+
+
 def test_separator_questions_do_not_complete_stage_three(stage3_forum_context):
     app, _, session_id, _ = stage3_forum_context
     started = datetime(2026, 11, 22, 8, 0, 0)

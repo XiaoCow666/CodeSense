@@ -29,7 +29,7 @@ ACTIVE_CONVERSATION_TARGET_SECONDS = 10 * 60
 ACTIVE_CONVERSATION_MAX_GAP_SECONDS = 3 * 60
 ACTIVE_CONVERSATION_MIN_MESSAGES = 3
 MAX_ENGAGEMENT_MESSAGE_CHARS = 2_000
-ASSESSMENT_VERSION = 20
+ASSESSMENT_VERSION = 21
 ASSESSMENT_SOURCE = "server_stage3_engagement"
 
 _QUESTION_INTENTS = frozenset({INTENT_ASK_TEACHER, INTENT_ASK_STUDENT})
@@ -193,6 +193,12 @@ _TASK_CONTEXT_STOP_WORDS = frozenset({
     "to",
     "value",
     "with",
+})
+_LOW_SPECIFICITY_TASK_CONTEXTS = frozenset({
+    "第一个",
+    "最后一个",
+    "进入",
+    "退出",
 })
 _EXPLANATION_CUES = (
     "因为",
@@ -673,6 +679,8 @@ def _contains_task_context(text: str, task_context: Iterable[Any]) -> bool:
         value = " ".join(str(raw_value or "").split()).strip().casefold()
         if not (2 <= len(value) <= 32) or value in generic_cues:
             continue
+        if _compact(value) in _LOW_SPECIFICITY_TASK_CONTEXTS:
+            continue
         ascii_tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]{1,31}", value)
         if ascii_tokens and all(ord(char) < 128 for char in value):
             meaningful_tokens = [
@@ -685,6 +693,17 @@ def _contains_task_context(text: str, task_context: Iterable[Any]) -> bool:
                     continue
             if len(ascii_tokens) > 1 and len(meaningful_tokens) < 2:
                 continue
+        elif (
+            _contains_ambiguous_task_cue(value)
+            and not _contains_any(value, _TASK_CUES)
+            and not _contains_programming_cue_pair(value)
+            and not _has_code_shape(value, allow_ambiguous_operators=True)
+        ):
+            # Server-owned titles and key steps can still be linguistically
+            # ambiguous.  Generic phrases such as “输入数据” or “输出结果”
+            # must not turn an otherwise everyday question into programming
+            # evidence merely because the whole phrase appears in it.
+            continue
         if _contains_any(lowered, (value,)):
             return True
     return False
@@ -720,7 +739,7 @@ def _semantic_operators(value: str) -> tuple[tuple[str, str, str], ...]:
 
     operand_pattern = r"[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?"
     binary_operator = r"<=|>=|==|!=|->|::|&&|\|\||[<>=+\-*/%]"
-    text = str(value or "").casefold()
+    text = _semantic_operator_scope(value).casefold()
     contexts: list[tuple[int, tuple[str, str, str]]] = []
     for match in re.finditer(
         rf"(?P<left>{operand_pattern})\s*(?P<operator>{binary_operator})\s*(?P<right>{operand_pattern})",
@@ -750,6 +769,24 @@ def _semantic_operators(value: str) -> tuple[tuple[str, str, str], ...]:
             match.group("right"),
         )))
     return tuple(context for _, context in sorted(contexts, key=lambda item: item[0]))
+
+
+def _semantic_operator_scope(value: str) -> str:
+    """Limit operator signatures to the actual question and its local context."""
+
+    fragments = _message_fragments(value)
+    scoped: list[str] = []
+    for index, fragment in enumerate(fragments):
+        if not _fragment_is_question(fragment):
+            continue
+        if (
+            index > 0
+            and _is_short_anaphoric_question(fragment)
+            and fragments[index - 1] not in scoped
+        ):
+            scoped.append(fragments[index - 1])
+        scoped.append(fragment)
+    return "\n".join(scoped) if scoped else str(value or "")
 
 
 __all__ = [
