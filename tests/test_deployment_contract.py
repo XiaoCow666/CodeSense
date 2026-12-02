@@ -66,3 +66,16 @@ def test_auto_review_and_deploy_workflow_enforces_trusted_collaborators():
         "/requirements.txt @XiaoCow666",
     ):
         assert protected_path in codeowners
+
+
+def test_readonly_inspector_workflow_uses_isolated_environment_and_allowlist():
+    workflow = (
+        REPO_ROOT / ".github" / "workflows" / "inspect-production-readonly.yml"
+    ).read_text(encoding="utf-8")
+
+    assert "workflow_dispatch:" in workflow
+    assert "permissions: {}" in workflow
+    assert "name: production-readonly" in workflow
+    assert '[[ "$ECS_SSH_USER" == "codesense-readonly" ]]' in workflow
+    assert '["XiaoCow666","ggboyxkw666","Swan1127"]' in workflow
+    assert "ECS_READONLY_SSH_PRIVATE_KEY" in workflow
