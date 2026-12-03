@@ -1274,10 +1274,10 @@
         return {
             id: 'stage3-teach-and-repair',
             title: '掌握关键思路并完成有效互动',
-            description: '覆盖3个关键点、完成4次有效提问或连续活跃对话10分钟，满足任一条件即可完成本阶段。',
+            description: '覆盖3个关键点、完成4次有效提问或累计有效互动10分钟，满足任一条件即可完成本阶段。',
             status: 'in_progress',
             progress_percent: Math.min(79, Math.round(score * 80)),
-            progress_detail: '关键点 0/3 · 有效提问 0/4 · 连续活跃 00:00/10:00',
+            progress_detail: '关键点 0/3 · 有效提问 0/4 · 累计有效互动 00:00/10:00',
             coverage_score: score,
             coverage_threshold: 0.8,
             covered_concepts: 0,
@@ -1287,7 +1287,7 @@
             steps: [
                 { id: 'coverage', label: '覆盖3个关键点（任选）', status: 'active' },
                 { id: 'questions', label: '完成4次有效提问（任选）', status: 'active' },
-                { id: 'active_dialogue', label: '连续活跃10分钟（任选）', status: 'active' },
+                { id: 'active_dialogue', label: '累计有效互动10分钟（任选）', status: 'active' },
                 { id: 'complete', label: '完成阶段三学习任务', status: 'todo' },
             ],
         };
@@ -2214,7 +2214,10 @@
 
     function applyForumUserGoal(rawGoal) {
         if (rawGoal && typeof rawGoal === 'object') {
-            state.forumUserGoal = sanitizeUserGoal(rawGoal, state.forumCoverageSummary || defaultCoverageSummary());
+            const nextGoal = sanitizeUserGoal(rawGoal, state.forumCoverageSummary || defaultCoverageSummary());
+            const previousProgress = Number(state.forumUserGoal && state.forumUserGoal.progress_percent) || 0;
+            nextGoal.progress_percent = Math.max(previousProgress, nextGoal.progress_percent);
+            state.forumUserGoal = nextGoal;
         } else if (!state.forumUserGoal) {
             state.forumUserGoal = defaultUserGoal(state.forumCoverageSummary || defaultCoverageSummary());
         }

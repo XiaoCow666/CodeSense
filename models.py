@@ -1048,6 +1048,12 @@ def init_db(app):
                 'school': "ALTER TABLE classes ADD COLUMN school VARCHAR(100) DEFAULT '酷森思大学'",
                 'college': "ALTER TABLE classes ADD COLUMN college VARCHAR(100) DEFAULT '计算机学院'",
             },
+            'thinking_sessions': {
+                'stage3_progress_high_water': (
+                    'ALTER TABLE thinking_sessions ADD COLUMN '
+                    'stage3_progress_high_water INTEGER NOT NULL DEFAULT 0'
+                ),
+            },
         }
         try:
             with db.engine.begin() as conn:
@@ -1771,6 +1777,8 @@ class ThinkingSession(db.Model):
     stage3_completed = db.Column(db.Boolean, default=False)
     stage3_teacher_rounds = db.Column(db.Integer, default=0)  # 老师Agent对话轮次
     stage3_student_rounds = db.Column(db.Integer, default=0)  # 坏学生Agent对话轮次
+    # 服务端持久化第三阶段最高进度，保证无效消息、状态重算和刷新都不会让进度回退。
+    stage3_progress_high_water = db.Column(db.Integer, nullable=False, default=0)
     # 总览
     total_time_seconds = db.Column(db.Integer, default=0)  # 总用时(秒)
     started_at = db.Column(db.DateTime, default=dt.utcnow)

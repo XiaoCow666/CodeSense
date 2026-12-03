@@ -129,7 +129,9 @@ def test_stage3_forum_renders_one_primary_reply_with_reply_context_and_action():
 
 def test_stage3_goal_shows_engagement_progress_and_finishes_the_forum():
     assert "progress_detail" in THINKING_JS
-    assert "关键点 0/3 · 有效提问 0/4 · 连续活跃 00:00/10:00" in ARENA_TEMPLATE
+    assert "关键点 0/3 · 有效提问 0/4 · 累计有效互动 00:00/10:00" in ARENA_TEMPLATE
+    assert "无效内容只是不增加进度，不会清除已有记录" in ARENA_TEMPLATE
+    assert "Math.max(previousProgress, nextGoal.progress_percent)" in THINKING_JS
     assert "function handleForumCompletion(payload)" in THINKING_JS
     assert "payload.user_goal.status === 'complete'" in THINKING_JS
     assert "['teacher_agent', 'student_agent'].forEach(role =>" in THINKING_JS

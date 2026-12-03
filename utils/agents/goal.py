@@ -163,13 +163,13 @@ def build_stage3_user_goal(
     progress_detail = completion_detail or (
         f"关键点 {min(covered_concepts, 3)}/3 · "
         f"有效提问 {min(effective_question_count, effective_question_target)}/{effective_question_target} · "
-        f"连续活跃 {_duration_label(active_seconds)}/{_duration_label(active_target_seconds)}"
+        f"累计有效互动 {_duration_label(active_seconds)}/{_duration_label(active_target_seconds)}"
     )
 
     return {
         "id": "stage3-teach-and-repair",
         "title": "掌握关键思路并完成有效互动",
-        "description": "覆盖3个关键点、完成4次有效提问或连续活跃对话10分钟，满足任一条件即可完成本阶段。",
+        "description": "覆盖3个关键点、完成4次有效提问或累计有效互动10分钟，满足任一条件即可完成本阶段。",
         "status": goal_status,
         "progress_percent": progress_percent,
         "progress_detail": progress_detail,
@@ -182,7 +182,7 @@ def build_stage3_user_goal(
         "steps": [
             {"id": "coverage", "label": "覆盖3个关键点（任选）", "status": "done" if coverage_step_done else "active"},
             {"id": "questions", "label": "完成4次有效提问（任选）", "status": "done" if question_step_done else "active"},
-            {"id": "active_dialogue", "label": "连续活跃10分钟（任选）", "status": "done" if active_step_done else "active"},
+            {"id": "active_dialogue", "label": "累计有效互动10分钟（任选）", "status": "done" if active_step_done else "active"},
             {"id": "complete", "label": "完成阶段三学习任务", "status": "done" if completed else "todo"},
         ],
     }
@@ -208,7 +208,7 @@ def _completion_detail(reasons: set[str]) -> str:
     if "effective_questions" in reasons:
         labels.append("已完成4次有效提问")
     if "active_conversation" in reasons:
-        labels.append("连续活跃对话已满10分钟")
+        labels.append("累计有效互动已满10分钟")
     return "、".join(labels) + "，学习任务完成" if labels else ""
 
 

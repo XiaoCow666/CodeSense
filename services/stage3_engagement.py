@@ -418,7 +418,12 @@ def summarize_stage3_engagement(
     *,
     task_context: Iterable[Any] = (),
 ) -> dict[str, Any]:
-    """Summarize cumulative questions and the latest uninterrupted streak."""
+    """Summarize cumulative engagement without erasing earlier valid work.
+
+    Invalid messages remain in the forum history but do not add progress. A
+    long pause also keeps prior progress: only the idle interval is omitted
+    from the accumulated active time.
+    """
 
     ordered = sorted(
         (event for event in events if isinstance(event, Mapping)),
@@ -464,34 +469,23 @@ def summarize_stage3_engagement(
         if assessment.valid_question:
             effective_question_count += 1
 
-    active_streak: list[tuple[datetime, EngagementAssessment]] = []
-    for event in valid_events:
-        if (
-            active_streak
-            and (event[0] - active_streak[-1][0]).total_seconds()
-            > ACTIVE_CONVERSATION_MAX_GAP_SECONDS
-        ):
-            active_streak = []
-        active_streak.append(event)
-
     active_seconds = 0
-    if len(active_streak) >= ACTIVE_CONVERSATION_MIN_MESSAGES:
-        active_seconds = max(
-            0,
-            int((active_streak[-1][0] - active_streak[0][0]).total_seconds()),
-        )
+    for previous, current in zip(valid_events, valid_events[1:]):
+        gap_seconds = max(0, int((current[0] - previous[0]).total_seconds()))
+        if gap_seconds <= ACTIVE_CONVERSATION_MAX_GAP_SECONDS:
+            active_seconds += gap_seconds
 
     return {
         "effective_message_count": len(valid_events),
         "effective_question_count": effective_question_count,
         "effective_question_target": EFFECTIVE_QUESTION_TARGET,
-        "active_message_count": len(active_streak),
+        "active_message_count": len(valid_events),
         "active_seconds": active_seconds,
         "active_target_seconds": ACTIVE_CONVERSATION_TARGET_SECONDS,
         "active_max_gap_seconds": ACTIVE_CONVERSATION_MAX_GAP_SECONDS,
         "questions_complete": effective_question_count >= EFFECTIVE_QUESTION_TARGET,
         "active_conversation_complete": (
-            len(active_streak) >= ACTIVE_CONVERSATION_MIN_MESSAGES
+            len(valid_events) >= ACTIVE_CONVERSATION_MIN_MESSAGES
             and active_seconds >= ACTIVE_CONVERSATION_TARGET_SECONDS
         ),
     }

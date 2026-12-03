@@ -982,7 +982,7 @@ def _stage3_user_goal(session_id: int, preset=None):
     engagement_summary['completion_reasons'] = list(
         completion_event.get('completion_reasons') or []
     )
-    return build_stage3_user_goal(
+    goal = build_stage3_user_goal(
         key_concepts=key_concepts,
         coverage_summary=coverage_summary,
         phase=snapshot.state.phase,
@@ -992,12 +992,23 @@ def _stage3_user_goal(session_id: int, preset=None):
         min_coverage=min_coverage,
         engagement_summary=engagement_summary,
     )
+    computed_progress = max(0, min(100, _safe_int(goal.get('progress_percent'))))
+    saved_progress = max(
+        0,
+        min(100, _safe_int(getattr(thinking_session, 'stage3_progress_high_water', 0))),
+    )
+    highest_progress = max(computed_progress, saved_progress)
+    if highest_progress > saved_progress:
+        thinking_session.stage3_progress_high_water = highest_progress
+        db.session.flush()
+    goal['progress_percent'] = highest_progress
+    return goal
 
 
 def _stage3_payload_with_goal(payload, thinking_session, runtime=None):
+    del runtime  # The route-owned goal also applies the persisted high-water mark.
     result = dict(payload or {})
-    getter = getattr(runtime, 'public_user_goal', None)
-    result['user_goal'] = getter() if callable(getter) else _stage3_user_goal(thinking_session.id)
+    result['user_goal'] = _stage3_user_goal(thinking_session.id)
     result['session_lifecycle'] = session_lifecycle_payload(thinking_session)
     return result
 
@@ -1438,6 +1449,10 @@ def start_session():
                 except Exception:
                     pass
 
+            user_goal = _stage3_user_goal(existing.id, preset=preset)
+            # Persist a newly discovered high-water mark before returning a
+            # restored session so refreshes can never lower the progress bar.
+            db.session.commit()
             return jsonify({
                 'success': True,
                 'session_id': existing.id,
@@ -1452,7 +1467,7 @@ def start_session():
                 'companion_history': companion_history,
                 'forum_history': forum_history,
                 'forum_state': forum_state,
-                'user_goal': _stage3_user_goal(existing.id, preset=preset),
+                'user_goal': user_goal,
                 'teacher_history': teacher_history,
                 'student_history': student_history,
                 'buggy_code_info': buggy_code_info,
