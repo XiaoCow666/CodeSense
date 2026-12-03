@@ -31,7 +31,7 @@
         solutionSortable: null,
         // Stage 3
         forumHistory: [],
-        forumTargetRole: 'auto',
+        forumTargetRole: 'teacher_agent',
         forumReplyContext: null,
         forumReplyEventId: null,
         forumCoverageSummary: null,
@@ -1318,13 +1318,12 @@
     }
 
     // ============================================================
-    // Stage 3: Feynman Teaching (Target-aware Forum)
+    // Stage 3: Feynman Teaching (Independent teacher/student panels)
     // ============================================================
     function initStage3() {
         state.feynmanPhase = 'chat';
         state.pendingForumRequestId = null;
         bindForumControls();
-        bindForumStickyHead();
         renderForumUserGoal();
         renderForumFeed();
         restoreForumReplyContext();
@@ -1356,9 +1355,11 @@
     }
 
     function sendForumMessage(options = {}) {
-        const input = document.getElementById('forum-input');
+        const requestedRole = normalizeForumTargetRole(options.targetRole || state.forumTargetRole);
+        const targetRole = requestedRole === 'student_agent' ? 'student_agent' : 'teacher_agent';
+        setForumTarget(targetRole);
+        const input = forumInputForRole(targetRole);
         const message = options.message ? String(options.message).trim() : (input ? input.value.trim() : '');
-        const targetRole = normalizeForumTargetRole(options.targetRole || state.forumTargetRole);
         const replyToEventId = getPersistedForumReplyEventId();
         if (!message || state.isLoading || state.pendingForumRequestId) return;
 
@@ -1394,13 +1395,14 @@
         }
         clearForumReplyContext();
         updateForumComposerState();
-        showTypingIndicator('forum');
+        const typingPanel = forumPanelName(targetRole);
+        showTypingIndicator(typingPanel);
 
         fetchAIStream('/thinking/api/stage3/forum/message', {
             method: 'POST',
             body: JSON.stringify(requestPayload)
         }).then(data => {
-            hideTypingIndicator('forum');
+            hideTypingIndicator(typingPanel);
             applyForumTurnPayload(data, {
                 requestId,
                 targetRole,
@@ -1412,7 +1414,7 @@
                 showNotification('消息已发送，但论坛记录尚未同步；请稍后刷新。', 'warning');
             });
         }).catch(err => {
-            hideTypingIndicator('forum');
+            hideTypingIndicator(typingPanel);
             removeForumEventsByRequestId(requestId);
             showError(err.message);
         }).finally(() => {
@@ -1435,7 +1437,7 @@
         if (state.feynmanPhase === 'code_generation') return;
         state.feynmanPhase = 'code_generation';
 
-        showTypingIndicator('forum');
+        showTypingIndicator('forum-student');
 
         fetchAIStream('/thinking/api/stage3/write_code', {
             method: 'POST',
@@ -1444,7 +1446,7 @@
                 request_id: newAgentRequestId('write')
             })
         }).then(data => {
-            hideTypingIndicator('forum');
+            hideTypingIndicator('forum-student');
             applyForumUserGoal(data && data.user_goal);
             if (data.success) {
                 state.feynmanPhase = 'code_review';
@@ -1472,7 +1474,7 @@
                 showError((data && data.error) || '代码练习生成失败，请稍后重试。');
             }
         }).catch(err => {
-            hideTypingIndicator('forum');
+            hideTypingIndicator('forum-student');
             state.feynmanPhase = 'chat';
             updateForumComposerState();
             showError(err.message);
@@ -1589,9 +1591,42 @@
     // ============================================================
     // Chat UI Helpers
     // ============================================================
+    function forumRoleSuffix(role) {
+        return role === 'student_agent' ? 'student' : 'teacher';
+    }
+
+    function forumPanelName(role) {
+        return `forum-${forumRoleSuffix(role)}`;
+    }
+
+    function forumInputForRole(role) {
+        return document.getElementById(`forum-input-${forumRoleSuffix(role)}`);
+    }
+
+    function forumSendButtonForRole(role) {
+        return document.getElementById(`forum-send-${forumRoleSuffix(role)}`);
+    }
+
+    function forumEventPanelRole(event) {
+        if (event && event.source_role === 'student_agent') return 'student_agent';
+        if (event && event.source_role === 'teacher_agent') return 'teacher_agent';
+        if (event && event.target_role === 'student_agent') return 'student_agent';
+        return 'teacher_agent';
+    }
+
+    function getForumEventContainer(event) {
+        return getMessageContainer(forumPanelName(forumEventPanelRole(event)));
+    }
+
     function getMessageContainer(panel) {
         if (panel === 'forum') {
-            return document.getElementById('forum-feed');
+            return getMessageContainer(forumPanelName(state.forumTargetRole));
+        }
+        if (panel === 'forum-teacher') {
+            return document.getElementById('forum-feed-teacher');
+        }
+        if (panel === 'forum-student') {
+            return document.getElementById('forum-feed-student');
         }
         return document.getElementById(`${panel}-messages`);
     }
@@ -1615,32 +1650,24 @@
     }
 
     function bindForumControls() {
-        const teacherBtn = document.getElementById('forum-target-teacher');
-        const studentBtn = document.getElementById('forum-target-student');
-        const clearReplyBtn = document.getElementById('forum-reply-clear');
-        const autoBtn = document.getElementById('forum-target-auto');
-        const input = document.getElementById('forum-input');
-
-        if (teacherBtn && !teacherBtn.dataset.bound) {
-            teacherBtn.dataset.bound = 'true';
-            teacherBtn.addEventListener('click', () => setForumTarget('teacher_agent'));
-        }
-        if (studentBtn && !studentBtn.dataset.bound) {
-            studentBtn.dataset.bound = 'true';
-            studentBtn.addEventListener('click', () => setForumTarget('student_agent'));
-        }
-        if (autoBtn && !autoBtn.dataset.bound) {
-            autoBtn.dataset.bound = 'true';
-            autoBtn.addEventListener('click', () => setForumTarget('auto'));
-        }
-        if (clearReplyBtn && !clearReplyBtn.dataset.bound) {
-            clearReplyBtn.dataset.bound = 'true';
-            clearReplyBtn.addEventListener('click', clearForumReplyContext);
-        }
-        if (input && !input.dataset.bound) {
+        document.querySelectorAll('[data-clear-forum-reply]').forEach(button => {
+            if (button.dataset.bound) return;
+            button.dataset.bound = 'true';
+            button.addEventListener('click', clearForumReplyContext);
+        });
+        ['teacher_agent', 'student_agent'].forEach(role => {
+            const input = forumInputForRole(role);
+            if (!input || input.dataset.bound) return;
             input.dataset.bound = 'true';
-            input.addEventListener('input', updateForumComposerState);
-        }
+            input.addEventListener('focus', () => setForumTarget(role));
+            input.addEventListener('input', () => {
+                if (state.forumTargetRole !== role) {
+                    setForumTarget(role);
+                    return;
+                }
+                updateForumComposerState();
+            });
+        });
     }
 
     function reconcileForumHistory(localRequestId) {
@@ -1710,11 +1737,24 @@
     }
 
     function renderForumFeed() {
-        const container = getMessageContainer('forum');
-        if (!container) return;
-        container.innerHTML = '';
+        const teacherContainer = getMessageContainer('forum-teacher');
+        const studentContainer = getMessageContainer('forum-student');
+        if (!teacherContainer || !studentContainer) return;
+        teacherContainer.innerHTML = '';
+        studentContainer.innerHTML = '';
 
-        if (state.forumHistory.length === 0) {
+        const counts = { teacher_agent: 0, student_agent: 0 };
+        state.forumHistory.forEach(event => {
+            const role = forumEventPanelRole(event);
+            const container = getForumEventContainer(event);
+            const node = createForumEventNode(event);
+            if (container && node) {
+                counts[role] += 1;
+                container.appendChild(node);
+            }
+        });
+
+        if (counts.teacher_agent === 0) {
             appendForumEvent({
                 event_id: 'forum-welcome-teacher',
                 event_type: 'agent_message',
@@ -1725,6 +1765,8 @@
                 visibility: 'public',
                 content: '老师会在这里公开解释你的问题，并在需要时引导出新的追问。',
             }, { persist: false });
+        }
+        if (counts.student_agent === 0) {
             appendForumEvent({
                 event_id: 'forum-welcome-student',
                 event_type: 'agent_message',
@@ -1735,18 +1777,9 @@
                 visibility: 'public',
                 content: '小明会在这里公开提问、追问，并在理解达标后给出需要你修复的错误代码。',
             }, { persist: false });
-            return;
         }
-
-        const fragment = document.createDocumentFragment();
-        state.forumHistory.forEach(event => {
-            const node = createForumEventNode(event);
-            if (node) {
-                fragment.appendChild(node);
-            }
-        });
-        container.appendChild(fragment);
-        container.scrollTop = container.scrollHeight;
+        teacherContainer.scrollTop = teacherContainer.scrollHeight;
+        studentContainer.scrollTop = studentContainer.scrollHeight;
     }
 
     function appendForumEvent(event, options = {}) {
@@ -1756,7 +1789,7 @@
         if (persist) {
             state.forumHistory = [...state.forumHistory, sanitized].slice(-MAX_PUBLIC_FORUM_EVENTS);
         }
-        const container = getMessageContainer('forum');
+        const container = getForumEventContainer(sanitized);
         if (!container) return sanitized;
         const node = createForumEventNode(sanitized);
         if (node) {
@@ -1826,9 +1859,10 @@
             replyAction.className = 'forum-reply-action';
             replyAction.textContent = '回复';
             replyAction.addEventListener('click', () => {
-                setForumTarget(replyTargetRoleForEvent(sanitized));
+                const targetRole = replyTargetRoleForEvent(sanitized);
+                setForumTarget(targetRole);
                 setForumReplyContext(sanitized);
-                const input = document.getElementById('forum-input');
+                const input = forumInputForRole(targetRole);
                 if (input) {
                     input.focus();
                 }
@@ -2069,7 +2103,9 @@
             replyToEventId = getPersistedForumReplyEventId();
         }
         const payload = {
-            target_role: normalizeForumTargetRole(state.forumTargetRole),
+            target_role: state.forumTargetRole === 'student_agent'
+                ? 'student_agent'
+                : 'teacher_agent',
             reply_to_event_id: replyToEventId,
         };
         if (!payload.reply_to_event_id && payload.target_role === 'teacher_agent') {
@@ -2098,7 +2134,9 @@
             const parsed = JSON.parse(rawState);
             if (!parsed || typeof parsed !== 'object') return null;
             return {
-                target_role: normalizeForumTargetRole(parsed.target_role || 'teacher_agent'),
+                target_role: parsed.target_role === 'student_agent'
+                    ? 'student_agent'
+                    : 'teacher_agent',
                 reply_to_event_id: optionalString(parsed.reply_to_event_id),
             };
         } catch (error) {
@@ -2196,8 +2234,6 @@
         const coverageLabel = document.getElementById('forum-goal-coverage-label');
         const nextAction = document.getElementById('forum-goal-next');
         const steps = document.getElementById('forum-goal-steps');
-        const input = document.getElementById('forum-input');
-        const sendButton = document.getElementById('forum-send');
         const progress = Math.max(0, Math.min(100, Number(goal.progress_percent) || 0));
         const statusLabels = {
             in_progress: '学习中',
@@ -2220,16 +2256,20 @@
                 : '等待关键点检查');
         }
         if (nextAction) nextAction.textContent = goal.next_action;
-        if (input) {
-            if (!input.dataset.learningPlaceholder) {
-                input.dataset.learningPlaceholder = input.getAttribute('placeholder') || '';
+        ['teacher_agent', 'student_agent'].forEach(role => {
+            const input = forumInputForRole(role);
+            const sendButton = forumSendButtonForRole(role);
+            if (input) {
+                if (!input.dataset.learningPlaceholder) {
+                    input.dataset.learningPlaceholder = input.getAttribute('placeholder') || '';
+                }
+                input.disabled = goal.status === 'complete';
+                input.placeholder = goal.status === 'complete'
+                    ? '本阶段学习任务已完成'
+                    : input.dataset.learningPlaceholder;
             }
-            input.disabled = goal.status === 'complete';
-            input.placeholder = goal.status === 'complete'
-                ? '本阶段学习任务已完成'
-                : input.dataset.learningPlaceholder;
-        }
-        if (sendButton) sendButton.disabled = goal.status === 'complete';
+            if (sendButton) sendButton.disabled = goal.status === 'complete';
+        });
         if (steps) {
             steps.innerHTML = '';
             goal.steps.forEach(item => {
@@ -2239,33 +2279,6 @@
                 steps.appendChild(step);
             });
         }
-    }
-
-    function bindForumStickyHead() {
-        const feed = document.getElementById('forum-feed');
-        const stickyHead = document.getElementById('forum-sticky-head');
-        if (!feed || !stickyHead || stickyHead.dataset.scrollBound) return;
-
-        stickyHead.dataset.scrollBound = 'true';
-        const panelBody = stickyHead.closest('.panel-body');
-        const scrollTargets = [feed, panelBody].filter(
-            (target, index, targets) => target && targets.indexOf(target) === index
-        );
-        let frameId = null;
-        const updateStickyState = () => {
-            frameId = null;
-            const isScrolled = scrollTargets.some(target => target.scrollTop > 4);
-            stickyHead.classList.toggle('is-scrolled', isScrolled);
-        };
-
-        scrollTargets.forEach(target => {
-            target.addEventListener('scroll', () => {
-                if (frameId === null) {
-                    frameId = requestAnimationFrame(updateStickyState);
-                }
-            }, { passive: true });
-        });
-        updateStickyState();
     }
 
     function sanitizeConceptCoverageItem(rawItem) {
@@ -2291,7 +2304,7 @@
 
     function applyRestoredForumState(rawState, rawGoal = null) {
         const defaultState = {
-            target_role: 'auto',
+            target_role: 'teacher_agent',
             reply_to_event_id: null,
             coverage_summary: defaultCoverageSummary(),
         };
@@ -2320,9 +2333,15 @@
                 reply_to_event_id: serverReplyEventId,
             };
         }
-        if (serverTargetRole === 'student_agent' || serverTargetRole === 'auto') {
+        if (serverTargetRole === 'student_agent') {
             return {
                 target_role: serverTargetRole,
+                reply_to_event_id: null,
+            };
+        }
+        if (serverTargetRole === 'auto') {
+            return {
+                target_role: 'teacher_agent',
                 reply_to_event_id: null,
             };
         }
@@ -2336,7 +2355,9 @@
         const replyEventId = validateRestorableForumReplyEventId(persistedComposer.reply_to_event_id);
         if (!replyEventId) {
             return {
-                target_role: normalizeForumTargetRole(persistedComposer.target_role || serverTargetRole),
+                target_role: persistedComposer.target_role === 'student_agent'
+                    ? 'student_agent'
+                    : 'teacher_agent',
                 reply_to_event_id: null,
             };
         }
@@ -2413,14 +2434,17 @@
     }
 
     function replyTargetRoleForEvent(event) {
-        if (event.source_role === 'teacher_agent' || event.source_role === 'student_agent') {
-            return event.source_role;
-        }
-        return normalizeForumTargetRole(event.target_role);
+        if (event && event.source_role === 'student_agent') return 'student_agent';
+        if (event && event.source_role === 'teacher_agent') return 'teacher_agent';
+        return event && event.target_role === 'student_agent'
+            ? 'student_agent'
+            : 'teacher_agent';
     }
 
     function setForumTarget(targetRole) {
-        state.forumTargetRole = normalizeForumTargetRole(targetRole);
+        state.forumTargetRole = targetRole === 'student_agent'
+            ? 'student_agent'
+            : 'teacher_agent';
         if (state.forumReplyContext) {
             const replyTargetRole = replyTargetRoleForEvent(state.forumReplyContext);
             if (replyTargetRole !== state.forumTargetRole) {
@@ -2433,29 +2457,29 @@
     }
 
     function updateForumTargetControls() {
-        const teacherBtn = document.getElementById('forum-target-teacher');
-        const studentBtn = document.getElementById('forum-target-student');
-        const autoBtn = document.getElementById('forum-target-auto');
-        if (teacherBtn) {
-            const selected = state.forumTargetRole === 'teacher_agent';
-            teacherBtn.classList.toggle('is-selected', selected);
-            teacherBtn.setAttribute('aria-pressed', String(selected));
-        }
-        if (studentBtn) {
-            const selected = state.forumTargetRole === 'student_agent';
-            studentBtn.classList.toggle('is-selected', selected);
-            studentBtn.setAttribute('aria-pressed', String(selected));
-        }
-        if (autoBtn) {
-            const selected = state.forumTargetRole === 'auto';
-            autoBtn.classList.toggle('is-selected', selected);
-            autoBtn.setAttribute('aria-pressed', String(selected));
-        }
+        document.querySelectorAll('.stage3-agent-chat[data-agent-role]').forEach(panel => {
+            panel.classList.toggle(
+                'is-active-composer',
+                panel.dataset.agentRole === state.forumTargetRole
+            );
+        });
+    }
+
+    function forumReplyContextContainers() {
+        return [
+            document.getElementById('forum-reply-context-teacher'),
+            document.getElementById('forum-reply-context-student'),
+        ].filter(Boolean);
+    }
+
+    function forumReplyContextForRole(role) {
+        return document.getElementById(`forum-reply-context-${forumRoleSuffix(role)}`);
     }
 
     function setForumReplyContext(event) {
         const sanitized = sanitizeForumEvent(event);
-        const container = document.getElementById('forum-reply-context');
+        const targetRole = sanitized ? replyTargetRoleForEvent(sanitized) : null;
+        const container = targetRole ? forumReplyContextForRole(targetRole) : null;
         const label = container ? container.querySelector('.forum-reply-context-label') : null;
         if (!sanitized || !isPersistedForumEvent(sanitized) || !container || !label) {
             clearForumReplyContext();
@@ -2463,6 +2487,9 @@
         }
         state.forumReplyContext = sanitized;
         state.forumReplyEventId = sanitized.event_id;
+        forumReplyContextContainers().forEach(item => {
+            item.hidden = item !== container;
+        });
         container.hidden = false;
         label.textContent = `正在回复 ${forumAvatar(sanitized.source_role).label}：${truncateText(sanitized.content, 48)}`;
         persistForumComposerState();
@@ -2476,16 +2503,13 @@
     }
 
     function clearForumReplyContext() {
-        const container = document.getElementById('forum-reply-context');
-        const label = container ? container.querySelector('.forum-reply-context-label') : null;
         state.forumReplyContext = null;
         state.forumReplyEventId = null;
-        if (container) {
+        forumReplyContextContainers().forEach(container => {
             container.hidden = true;
-        }
-        if (label) {
-            label.textContent = '未选择回复对象';
-        }
+            const label = container.querySelector('.forum-reply-context-label');
+            if (label) label.textContent = '未选择回复对象';
+        });
         persistForumComposerState();
     }
 
@@ -2505,18 +2529,21 @@
     }
 
     function updateForumComposerState() {
-        const input = document.getElementById('forum-input');
-        const sendBtn = document.getElementById('forum-send');
         const pending = Boolean(state.pendingForumRequestId);
-        const hasText = Boolean(input && input.value.trim());
-        if (input) {
-            input.disabled = pending;
-            input.setAttribute('aria-busy', String(pending));
-        }
-        if (sendBtn) {
-            sendBtn.disabled = pending || !hasText;
-            sendBtn.setAttribute('aria-busy', String(pending));
-        }
+        const completed = Boolean(state.forumUserGoal && state.forumUserGoal.status === 'complete');
+        ['teacher_agent', 'student_agent'].forEach(role => {
+            const input = forumInputForRole(role);
+            const sendBtn = forumSendButtonForRole(role);
+            const hasText = Boolean(input && input.value.trim());
+            if (input) {
+                input.disabled = pending || completed;
+                input.setAttribute('aria-busy', String(pending));
+            }
+            if (sendBtn) {
+                sendBtn.disabled = pending || completed || !hasText;
+                sendBtn.setAttribute('aria-busy', String(pending));
+            }
+        });
     }
 
     function removeForumEventsByRequestId(requestId) {

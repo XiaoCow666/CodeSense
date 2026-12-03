@@ -14,99 +14,84 @@ def _slice(text: str, start: str, end: str) -> str:
     return text[start_index:end_index]
 
 
-def test_stage3_template_exposes_forum_dom_contract():
+def test_stage3_template_exposes_two_independent_agent_panels():
     required_ids = (
-        'id="stage3-forum"',
-        'id="forum-sticky-head"',
+        'id="stage-3"',
         'id="forum-goal-card"',
         'id="forum-goal-progress-bar"',
         'id="forum-goal-steps"',
-        'id="forum-feed"',
-        'id="forum-target-teacher"',
-        'id="forum-target-student"',
-        'id="forum-target-auto"',
-        'id="forum-input"',
-        'id="forum-send"',
-        'id="forum-reply-context"',
+        'id="forum-feed-teacher"',
+        'id="forum-feed-student"',
+        'id="forum-input-teacher"',
+        'id="forum-input-student"',
+        'id="forum-send-teacher"',
+        'id="forum-send-student"',
+        'id="forum-reply-context-teacher"',
+        'id="forum-reply-context-student"',
     )
 
     for marker in required_ids:
         assert marker in ARENA_TEMPLATE
 
-    assert 'class="forum-feed"' in ARENA_TEMPLATE
-    assert 'class="forum-reply-context"' in ARENA_TEMPLATE
-    assert "position: sticky" in THINKING_CSS
-    assert "top: 0" in THINKING_CSS
-    assert "translate3d(0, -2px, 0)" in THINKING_CSS
-    assert "backdrop-filter: blur(10px)" in THINKING_CSS
+    assert 'data-agent-role="teacher_agent"' in ARENA_TEMPLATE
+    assert 'data-agent-role="student_agent"' in ARENA_TEMPLATE
+    assert 'id="forum-target-auto"' not in ARENA_TEMPLATE
+    assert 'id="forum-input"' not in ARENA_TEMPLATE
+    assert 'id="forum-feed"' not in ARENA_TEMPLATE
+    assert ".stage3-agent-panel-body" in THINKING_CSS
+    assert ".stage3-agent-chat" in THINKING_CSS
+    assert ".stage3-agent-feed" in THINKING_CSS
 
 
-def test_stage3_target_controls_remain_in_the_sticky_header():
-    sticky_block = _slice(
+def test_stage3_places_teacher_on_the_left_and_student_on_the_right():
+    teacher_block = _slice(
         ARENA_TEMPLATE,
-        '<div class="forum-sticky-head"',
-        '<div class="forum-feed"',
+        'id="stage-3"',
+        'id="stage-4"',
+    )
+    student_block = _slice(
+        ARENA_TEMPLATE,
+        'id="stage3-goal-panel"',
+        'id="student-agent-panel"',
     )
 
-    assert 'class="forum-toolbar"' in sticky_block
-    assert 'class="forum-goal-card"' not in sticky_block
-    assert ".forum-sticky-head" in THINKING_CSS
-    assert "bindForumStickyHead" in THINKING_JS
-    assert "const scrollTargets = [feed, panelBody].filter" in THINKING_JS
-    assert "requestAnimationFrame(updateStickyState)" in THINKING_JS
-    assert "classList.toggle('is-scrolled', isScrolled)" in THINKING_JS
+    assert '老师辅导' in teacher_block
+    assert 'id="forum-feed-teacher"' in teacher_block
+    assert '教同学（小明）' in student_block
+    assert 'id="forum-feed-student"' in student_block
+    assert 'id="forum-goal-card"' in student_block
+    assert "grid-template-columns: repeat(2, minmax(0, 1fr))" in THINKING_CSS
+    assert "tabLeftBtn.textContent = '老师辅导'" in ARENA_TEMPLATE
+    assert "tabRightBtn.textContent = '教小明'" in ARENA_TEMPLATE
 
 
-def test_stage3_uses_the_right_rail_for_dynamic_goal_and_moves_guide_below_forum():
+def test_stage3_keeps_current_goal_and_guide_features_around_the_dual_panels():
     goal_panel_block = _slice(
         ARENA_TEMPLATE,
         'id="stage3-goal-panel"',
         'id="student-agent-panel"',
     )
-    forum_block = _slice(
-        ARENA_TEMPLATE,
-        'id="stage3-forum"',
-        '<div class="forum-feed"',
-    )
-
     assert 'id="forum-goal-card"' in goal_panel_block
-    assert 'id="forum-goal-card"' not in forum_block
     assert 'stage3-guide-drawer' in ARENA_TEMPLATE
     assert ARENA_TEMPLATE.index('id="student-agent-panel"') > ARENA_TEMPLATE.index('</div><!-- .arena-body -->')
-    assert "grid-template-columns: minmax(0, 1fr) minmax(320px, 420px)" in THINKING_CSS
     assert "#stage3-goal-panel" in THINKING_CSS
     assert "#stage3-goal-panel .forum-goal-steps" in THINKING_CSS
-    assert "grid-template-columns: repeat(3, minmax(0, 1fr))" in THINKING_CSS
     assert "stage3-guide-drawer" in THINKING_CSS
     assert "goalPanel.classList.add('active')" in ARENA_TEMPLATE
-    assert "tabRightBtn.textContent = '学习任务'" in ARENA_TEMPLATE
+    assert "triggerCodeWritingPhase" in THINKING_JS
+    assert 'id="code-review-section"' in ARENA_TEMPLATE
 
 
-def test_stage3_target_controls_default_to_auto_with_visible_and_aria_state():
-    teacher_button = _slice(
-        ARENA_TEMPLATE,
-        '<button type="button" class="forum-target-btn" id="forum-target-teacher"',
-        '</button>',
-    )
-    student_button = _slice(
-        ARENA_TEMPLATE,
-        '<button type="button" class="forum-target-btn" id="forum-target-student"',
-        '</button>',
-    )
-    auto_button = _slice(
-        ARENA_TEMPLATE,
-        '<button type="button" class="forum-target-btn is-selected" id="forum-target-auto"',
-        '</button>',
-    )
-
-    assert 'data-target-role="teacher_agent"' in teacher_button
-    assert 'aria-pressed="false"' in teacher_button
-    assert 'data-target-role="student_agent"' in student_button
-    assert 'aria-pressed="false"' in student_button
-    assert 'data-target-role="auto"' in auto_button
-    assert 'aria-pressed="true"' in auto_button
-    assert ".forum-target-btn.is-selected" in THINKING_CSS
-    assert '.forum-target-btn[aria-pressed="true"]' in THINKING_CSS
+def test_each_stage3_composer_sends_to_its_fixed_agent_without_auto_selection():
+    assert "sendForumMessage({targetRole:'teacher_agent'})" in ARENA_TEMPLATE
+    assert "sendForumMessage({targetRole:'student_agent'})" in ARENA_TEMPLATE
+    assert "forumTargetRole: 'teacher_agent'" in THINKING_JS
+    assert "const targetRole = requestedRole === 'student_agent' ? 'student_agent' : 'teacher_agent';" in THINKING_JS
+    assert "function forumInputForRole(role)" in THINKING_JS
+    assert "function forumSendButtonForRole(role)" in THINKING_JS
+    assert "document.querySelectorAll('.stage3-agent-chat[data-agent-role]')" in THINKING_JS
+    assert "id=\"forum-target-auto\"" not in ARENA_TEMPLATE
+    assert "按当前内容决定谁先回应" not in ARENA_TEMPLATE
 
 
 def test_send_forum_message_posts_only_the_public_routing_payload():
@@ -136,6 +121,8 @@ def test_stage3_forum_renders_one_primary_reply_with_reply_context_and_action():
     assert "message_kind" in THINKING_JS
     assert "payload.user_goal" in THINKING_JS
     assert "renderForumUserGoal" in THINKING_JS
+    assert "function forumEventPanelRole(event)" in THINKING_JS
+    assert "const container = getForumEventContainer(event);" in THINKING_JS
 
 
 def test_stage3_goal_shows_engagement_progress_and_finishes_the_forum():
@@ -143,6 +130,7 @@ def test_stage3_goal_shows_engagement_progress_and_finishes_the_forum():
     assert "关键点 0/3 · 有效提问 0/4 · 连续活跃 00:00/10:00" in ARENA_TEMPLATE
     assert "function handleForumCompletion(payload)" in THINKING_JS
     assert "payload.user_goal.status === 'complete'" in THINKING_JS
+    assert "['teacher_agent', 'student_agent'].forEach(role =>" in THINKING_JS
     assert "input.disabled = goal.status === 'complete'" in THINKING_JS
     assert "sendButton.disabled = goal.status === 'complete'" in THINKING_JS
     assert "本次作业的引导学习已完成" in THINKING_JS
@@ -164,12 +152,15 @@ def test_student_probe_switches_the_selected_target_to_student_agent():
     assert "forum_state.target_role === 'student_agent'" in THINKING_JS
 
 
-def test_forum_uses_one_current_turn_and_exposes_auto_arbitration():
+def test_forum_uses_one_current_turn_with_explicit_panel_routing():
     assert "function requestStudentProbe()" not in THINKING_JS
     assert "'/thinking/api/stage3/forum/student-probe'" not in THINKING_JS
     assert "target_role: targetRole" in THINKING_JS
-    assert "id=\"forum-target-auto\"" in ARENA_TEMPLATE
-    assert "按当前内容决定谁先回应" in ARENA_TEMPLATE
+    assert "id=\"forum-target-auto\"" not in ARENA_TEMPLATE
+    assert "按当前内容决定谁先回应" not in ARENA_TEMPLATE
+    assert "getMessageContainer('forum-teacher')" in THINKING_JS
+    assert "getMessageContainer('forum-student')" in THINKING_JS
+    assert "getForumEventContainer(event)" in THINKING_JS
     assert "interventions.forEach" not in THINKING_JS
 
 

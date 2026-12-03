@@ -219,50 +219,31 @@
                 </div>
             </div>
 
-            <!-- ===== STAGE 3: Feynman Teaching (Public Forum) ===== -->
+            <!-- ===== STAGE 3: Feynman Teaching (Teacher Panel) ===== -->
             <div class="stage-section" id="stage-3">
                 <div class="panel-header">
-                    <h3><i class="bi bi-people"></i> 阶段三：公开讨论区</h3>
-                    <span style="font-size: 12px; color: var(--arena-text-dim);">公开向老师或小明发言，并在讨论中完成代码修复</span>
+                    <h3><i class="bi bi-mortarboard"></i> 老师辅导</h3>
+                    <span style="font-size: 12px; color: var(--arena-text-dim);">向老师请教，深化理解</span>
                 </div>
-                <div class="panel-body">
-                    <div class="stage3-forum" id="stage3-forum">
-                        <div class="forum-sticky-head" id="forum-sticky-head">
-                            <div class="forum-toolbar">
-                                <div class="forum-targets" role="group" aria-label="选择下一条消息的接收对象">
-                                    <button type="button" class="forum-target-btn" id="forum-target-teacher"
-                                            data-target-role="teacher_agent" aria-pressed="false">
-                                        <span class="forum-target-label">发给老师</span>
-                                        <span class="forum-target-hint">直接指定老师答疑</span>
-                                    </button>
-                                    <button type="button" class="forum-target-btn" id="forum-target-student"
-                                        data-target-role="student_agent" aria-pressed="false">
-                                        <span class="forum-target-label">发给小明</span>
-                                        <span class="forum-target-hint">直接回答小明的问题</span>
-                                    </button>
-                                    <button type="button" class="forum-target-btn is-selected" id="forum-target-auto"
-                                            data-target-role="auto" aria-pressed="true">
-                                        <span class="forum-target-label">自动安排</span>
-                                        <span class="forum-target-hint">按当前内容决定谁先回应</span>
-                                    </button>
-                                </div>
-                                <div class="forum-reply-context" id="forum-reply-context" hidden aria-live="polite">
-                                    <span class="forum-reply-context-label">未选择回复对象</span>
-                                    <button type="button" class="forum-reply-clear" id="forum-reply-clear">取消回复</button>
-                                </div>
-                            </div>
+                <div class="panel-body stage3-agent-panel-body">
+                    <div class="stage3-agent-chat" data-agent-role="teacher_agent">
+                        <div class="forum-reply-context" id="forum-reply-context-teacher" hidden aria-live="polite">
+                            <span class="forum-reply-context-label">未选择回复对象</span>
+                            <button type="button" class="forum-reply-clear" data-clear-forum-reply>取消回复</button>
                         </div>
-                        <div class="forum-feed" id="forum-feed" role="log" aria-live="polite" aria-relevant="additions text">
-                            <!-- Public forum timeline -->
+                        <div class="forum-feed stage3-agent-feed" id="forum-feed-teacher" role="log"
+                             aria-label="老师辅导对话" aria-live="polite" aria-relevant="additions text">
+                            <!-- Teacher conversation -->
                         </div>
                         <div class="chat-input-area forum-input-area">
-                            <input class="chat-input" id="forum-input" type="text"
-                                   placeholder="输入你要公开发送的消息..."
-                                   onkeydown="if(event.key==='Enter'){ThinkingArena.sendForumMessage()}">
-                            <button class="arena-btn-voice" onclick="ThinkingArena.startVoiceInput('forum-input', this)" title="语音输入" style="margin-right: 6px;">
+                            <input class="chat-input" id="forum-input-teacher" type="text"
+                                   placeholder="向老师提问..."
+                                   onkeydown="if(event.key==='Enter'){ThinkingArena.sendForumMessage({targetRole:'teacher_agent'})}">
+                            <button class="arena-btn-voice" onclick="ThinkingArena.startVoiceInput('forum-input-teacher', this)" title="语音输入" style="margin-right: 6px;">
                                 <i class="bi bi-mic"></i>
                             </button>
-                            <button class="arena-btn-send" id="forum-send" onclick="ThinkingArena.sendForumMessage()">
+                            <button class="arena-btn-send" id="forum-send-teacher" aria-label="发送给老师"
+                                    onclick="ThinkingArena.sendForumMessage({targetRole:'teacher_agent'})">
                                 <i class="bi bi-send-fill"></i>
                             </button>
                         </div>
@@ -296,7 +277,7 @@
             </div>
         </div>
 
-        <!-- ===== Right Panel: AI Companion / Stage 3 Dynamic Goal ===== -->
+        <!-- ===== Right Panel: AI Companion / Stage 3 Student Panel ===== -->
         <div class="arena-panel" id="right-panel">
             <!-- Default: AI Companion (Stages 1-2) -->
             <div id="ai-companion-panel" class="stage-section active">
@@ -329,14 +310,36 @@
                 </div>
             </div>
 
-            <!-- Stage 3: Dynamic Learning Goal -->
+            <!-- Stage 3: Student Agent and Dynamic Learning Goal -->
             <div id="stage3-goal-panel" class="stage-section">
                 <div class="panel-header">
-                    <h3><i class="bi bi-bullseye"></i> 当前学习任务</h3>
-                    <span style="font-size: 12px; color: var(--arena-text-dim);">实时目标</span>
+                    <h3><i class="bi bi-person-raised-hand"></i> 教同学（小明）</h3>
+                    <span style="font-size: 12px; color: var(--arena-text-dim);">把你学到的教给他</span>
                 </div>
-                <div class="panel-body stage3-goal-panel-body">
-                    <details class="forum-goal-card" id="forum-goal-card" aria-labelledby="forum-goal-title">
+                <div class="panel-body stage3-agent-panel-body">
+                    <div class="stage3-agent-chat" data-agent-role="student_agent">
+                        <div class="forum-reply-context" id="forum-reply-context-student" hidden aria-live="polite">
+                            <span class="forum-reply-context-label">未选择回复对象</span>
+                            <button type="button" class="forum-reply-clear" data-clear-forum-reply>取消回复</button>
+                        </div>
+                        <div class="forum-feed stage3-agent-feed" id="forum-feed-student" role="log"
+                             aria-label="教小明对话" aria-live="polite" aria-relevant="additions text">
+                            <!-- Student-agent conversation -->
+                        </div>
+                        <div class="chat-input-area forum-input-area">
+                            <input class="chat-input" id="forum-input-student" type="text"
+                                   placeholder="教小明解题..."
+                                   onkeydown="if(event.key==='Enter'){ThinkingArena.sendForumMessage({targetRole:'student_agent'})}">
+                            <button class="arena-btn-voice" onclick="ThinkingArena.startVoiceInput('forum-input-student', this)" title="语音输入" style="margin-right: 6px;">
+                                <i class="bi bi-mic"></i>
+                            </button>
+                            <button class="arena-btn-send" id="forum-send-student" aria-label="发送给小明"
+                                    onclick="ThinkingArena.sendForumMessage({targetRole:'student_agent'})">
+                                <i class="bi bi-send-fill"></i>
+                            </button>
+                        </div>
+                    </div>
+                    <details class="forum-goal-card stage3-progress-drawer" id="forum-goal-card" aria-labelledby="forum-goal-title">
                         <summary class="forum-goal-summary">
                             <div class="forum-goal-head">
                                 <div>
@@ -381,7 +384,7 @@
         <div class="stage3-guide-panel">
             <div class="stage3-guide-card">
                 <h4>发言规则</h4>
-                <p>先选择收件人，再发送公开消息。老师负责讲解，小明负责追问和代码检查。</p>
+                <p>左侧向老师提问，右侧给小明讲解。两个窗口独立发送，消息仍由服务端统一保存。</p>
             </div>
             <div class="stage3-guide-card">
                 <h4>回复关系</h4>
@@ -467,9 +470,9 @@
                     tabPreviewBtn.style.display = 'inline-block';
                     tabRightBtn.textContent = 'AI 伴学';
                 } else if (currentStage === 3) {
-                    tabLeftBtn.textContent = '公开论坛';
+                    tabLeftBtn.textContent = '老师辅导';
                     tabPreviewBtn.style.display = 'none';
-                    tabRightBtn.textContent = '学习任务';
+                    tabRightBtn.textContent = '教小明';
                 }
             }
 
