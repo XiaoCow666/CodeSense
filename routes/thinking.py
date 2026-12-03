@@ -214,93 +214,88 @@ def _stage3_forum_history(session_id: int):
     return MemoryStore(SqlAlchemyEventStore()).forum_events(session_id)
 
 
-def _stage3_initial_question(assignment, preset) -> str:
-    """Build a task-specific opening prompt without exposing private artifacts."""
-    difficulty = {}
-    if preset:
-        difficulty = preset.get_difficulty_config() or {}
+_STAGE3_TEACHER_WELCOME = '在教的过程中有任何问题不懂都可以问我。'
 
-    candidates = [
-        difficulty.get('stage3_initial_question'),
-        difficulty.get('initial_question'),
-    ]
-    guided_questions = difficulty.get('guided_questions')
-    if isinstance(guided_questions, list):
-        candidates.extend(guided_questions)
-    question = next(
-        (str(item).strip() for item in candidates if isinstance(item, str) and item.strip()),
-        '',
-    )
 
+def _stage3_initial_student_question(assignment) -> str:
+    """Let Xiaoming begin from understanding the assignment itself."""
     title = str(getattr(assignment, 'title', '') or '').strip() or '这道题'
-    description = str(getattr(assignment, 'description', '') or '').strip()
-    key_steps = preset.get_key_steps() if preset else []
-    focus = (
-        next(
-            (item.strip() for item in key_steps if isinstance(item, str) and item.strip()),
-            '',
-        )
-        if isinstance(key_steps, list)
-        else ''
-    )
-
-    if question:
-        prompt = (
-            f'我们先围绕题目《{title}》开始：{question} '
-            '请先用自己的话说说目前的理解，老师会根据你的回答继续引导。'
-        )
-    elif focus:
-        prompt = (
-            f'我们先围绕题目《{title}》开始。请你用自己的话说说对“{focus}”的理解，'
-            f'并结合题目要求说明你的处理思路。{description[:180]}'
-        )
-    elif description:
-        prompt = (
-            f'我们先从题目《{title}》开始。请用自己的话说说你准备如何处理：'
-            f'{description[:220]}'
-        )
-    else:
-        prompt = f'我们先从题目《{title}》开始，请用自己的话说说你的解题思路。'
-    return sanitize_response(prompt)[:800]
+    return sanitize_response(
+        f'我想先从理解题目开始。对于《{title}》，你能先用自己的话告诉我，'
+        '这道题要解决什么问题吗？'
+    )[:800]
 
 
-def _ensure_stage3_initial_prompt(thinking_session, assignment, preset) -> bool:
-    """Persist exactly one public teacher opening for an empty Stage 3 forum."""
+def _ensure_stage3_initial_prompts(thinking_session, assignment, preset) -> bool:
+    """Persist one Teacher welcome and one Xiaoming opening for a new forum."""
+    del preset  # Openings intentionally use only public assignment information.
     if not _stage3_session_is_active(thinking_session):
         return False
 
-    initial_request_id = f'stage3-initial:{thinking_session.id}'
     existing_logs = ThinkingStageLog.query.filter_by(
         session_id=thinking_session.id,
         stage=3,
     ).all()
+    added = False
+    for log in existing_logs:
+        metadata = log.get_metadata() or {}
+        if (
+            log.event_type == 'agent_message'
+            and log.role == AgentRole.TEACHER_AGENT.value
+            and bool(metadata.get('initial_prompt'))
+            and log.content != _STAGE3_TEACHER_WELCOME
+        ):
+            # This is a system-authored greeting, not learner content. Keep
+            # restored sessions aligned with the new on-demand Teacher role.
+            log.content = _STAGE3_TEACHER_WELCOME
+            added = True
+    public_dialogue_logs = [
+        log for log in existing_logs
+        if log.event_type in {'agent_message', 'agent_user_message', 'chat'}
+    ]
     if any(
-        (log.get_metadata() or {}).get('request_id') == initial_request_id
-        for log in existing_logs
+        not bool((log.get_metadata() or {}).get('initial_prompt'))
+        for log in public_dialogue_logs
     ):
-        return False
-    if _stage3_forum_history(thinking_session.id):
-        return False
+        return added
 
-    prompt = _stage3_initial_question(assignment, preset)
-    if not prompt:
-        return False
-    _log_event(
-        thinking_session.id,
-        3,
-        'agent_message',
-        AgentRole.TEACHER_AGENT.value,
-        prompt,
-        metadata={
-            'request_id': initial_request_id,
-            'source_role': AgentRole.TEACHER_AGENT.value,
-            'target_role': Stage3Target.USER.value,
-            'message_kind': Stage3MessageKind.AGENT_MESSAGE.value,
-            'visibility': 'public',
-            'initial_prompt': True,
-        },
+    initial_roles = {
+        log.role
+        for log in public_dialogue_logs
+        if bool((log.get_metadata() or {}).get('initial_prompt'))
+    }
+    openings = (
+        (
+            AgentRole.TEACHER_AGENT,
+            _STAGE3_TEACHER_WELCOME,
+            Stage3MessageKind.AGENT_MESSAGE,
+        ),
+        (
+            AgentRole.STUDENT_AGENT,
+            _stage3_initial_student_question(assignment),
+            Stage3MessageKind.STUDENT_PROBE,
+        ),
     )
-    return True
+    for role, content, message_kind in openings:
+        if role.value in initial_roles or not content:
+            continue
+        _log_event(
+            thinking_session.id,
+            3,
+            'agent_message',
+            role.value,
+            content,
+            metadata={
+                'request_id': f'stage3-initial:{thinking_session.id}:{role.value}',
+                'source_role': role.value,
+                'target_role': Stage3Target.USER.value,
+                'message_kind': message_kind.value,
+                'visibility': 'public',
+                'initial_prompt': True,
+            },
+        )
+        added = True
+    return added
 
 
 def _stage3_target_role(data: dict, *, default_role: AgentRole | None = None, required: bool = False):
@@ -742,7 +737,9 @@ def _stage3_forum_state(session_id: int):
     pending_target = _safe_stage3_probe_target(pending_probe)
     intent_target = _safe_stage3_probe_target(coverage_summary.get('student_probe_intent'))
     reply_to_event_id = None
-    target_role = Stage3Target.AUTO.value
+    # Xiaoming is the primary teaching target.  The Teacher remains available
+    # in its independent panel only when the learner actively asks for help.
+    target_role = AgentRole.STUDENT_AGENT.value
     student_target = pending_target or intent_target
     if isinstance(student_target, dict) and student_target:
         target_role = AgentRole.STUDENT_AGENT.value
@@ -1340,7 +1337,7 @@ def start_session():
                     existing,
                     f'stage3-resume:{existing.id}',
                 )
-            _ensure_stage3_initial_prompt(existing, assignment, preset)
+            _ensure_stage3_initial_prompts(existing, assignment, preset)
             db.session.commit()
             lifecycle = session_lifecycle_payload(existing)
             forum_history = _stage3_forum_history(existing.id)
@@ -1777,7 +1774,7 @@ def stage2_verify():
                 ts.stage2_completed = True
                 ts.current_stage = 3
                 _log_event(session_id, 2, 'stage_pass', 'system', '逐步构建程序验证通过')
-                _ensure_stage3_initial_prompt(ts, assignment, preset)
+                _ensure_stage3_initial_prompts(ts, assignment, preset)
             else:
                 _log_event(
                     session_id, 2, 'verify_fail', 'system', '验证未通过',
@@ -3127,7 +3124,7 @@ def debug_jump_stage():
             preset = AssignmentThinkingPreset.query.filter_by(
                 assignment_id=ts.assignment_id,
             ).first()
-            _ensure_stage3_initial_prompt(ts, assignment, preset)
+            _ensure_stage3_initial_prompts(ts, assignment, preset)
 
         db.session.commit()
         return jsonify({'success': True, 'current_stage': ts.current_stage, 'status': ts.status})

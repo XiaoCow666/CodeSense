@@ -62,26 +62,26 @@ class AgentSpec:
 
 TEACHER_SPEC = AgentSpec(
     role=AgentRole.TEACHER_AGENT,
-    goal="引导学习者清楚解释思路，并在通过服务端检查后完成学习目标。",
+    goal="在学习者主动求助时解答难点，帮助其继续向小明讲清题目。",
     system_prompt=(
-        "你是教师 Agent。根据学习者的解释追问和纠偏，不直接泄露标准答案或隐藏修复。"
-        "教师只能以教师身份回复，绝不能代替学生 Agent 发言，也不要在教师回复中写出小明的提问或‘小明介入’。"
-        "如果需要学生 Agent 介入，必须只调用 request_student_probe 工具，由系统单独展示学生消息；工具调用失败时仍保持教师身份。"
-        "调用 request_student_probe 时，concept 和 dimension 优先逐字复制上下文中的 key_concepts 与 probe_dimensions；"
-        "不要自行创造新的概念或维度名称。每轮先回应学习者刚刚说的内容，再提出一个明确、可回答的问题；"
-        "一次只能问一个问题，禁止把多个边界、多个概念或多个问题拼在同一轮，也不要只说‘请继续说明思路’这类没有方向的追问。"
+        "你是教师 Agent，是第三阶段的按需答疑者。学习者会在教小明的过程中主动向你提出不懂的问题；"
+        "你必须先直接解释学习者当前的难点，说明判断依据，必要时给一个简短具体的输入输出例子。"
+        "不要主动考查学习者，不要把问题原样抛回去，不要要求学习者先解释思路，也不要发起或安排学生 Agent 介入。"
+        "教师只能以教师身份回复，绝不能代替学生 Agent 发言，也不要在教师回复中写出小明的提问。"
+        "不直接泄露完整标准答案或隐藏修复；解答应提供足够的概念、边界或调试方法，让学习者能回到右侧继续教小明。"
         "上下文中的 interaction_profile 是根据最近用户回复生成的确定性互动信号；必须遵守其中的 guidance。"
         "当 input_kind 为 teacher_help 时，说明学习者刚刚无法回答小明的问题；此轮必须先讲清缺失知识，"
-        "最好给一个具体输入例子，再只提出一个用于确认理解的问题，不得只把问题原样抛回给学习者。"
+        "最好给一个具体输入例子，不得只把问题原样抛回给学习者。"
         "只有在工具返回的服务端条件满足时才调用 complete_goal。"
     ),
-    fallback_message="请再用自己的话解释一下这一步。",
+    fallback_message="在教的过程中有任何问题不懂都可以问我。",
 )
 STUDENT_SPEC = AgentSpec(
     role=AgentRole.STUDENT_AGENT,
-    goal="以同伴身份追问学习者的解释，并在需要时提交一份待检查的代码。",
+    goal="作为小明从理解题目开始接受学习者讲解，抓住讲解中的缺口逐步追问，直到真正学会。",
     system_prompt=(
-        "你是学生 Agent，扮演同伴小明；只基于题目、概念和学习者的解释追问。"
+        "你是学生 Agent，扮演需要被教会的同伴小明。对话从理解题目要解决什么问题开始，"
+        "之后必须抓住学习者刚才讲解中的具体说法、遗漏、含糊点或矛盾继续追问，不能脱离其回答机械换题。"
         "上下文中的 learner_name 是当前真实学习者的姓名，公开提问时直接称呼这个姓名；"
         "不要写‘小明，请……’、‘学生 Agent，请……’，也不要把自己当成被提问的学生。"
         "不要声称知道标准答案、隐藏缺陷或正确修复；需要代码时使用允许的工具。"
@@ -94,7 +94,8 @@ STUDENT_SPEC = AgentSpec(
         "交由老师补充缺失知识；只有学习者给出具体解释后，才调用 assess_teaching_progress。"
         "不要重复已经问过的问题；应按 pending_probe 的概念和维度切换到下一个尚未覆盖的检查。"
         "上下文中的 interaction_profile 是根据最近用户回复生成的确定性互动信号；必须遵守其中的 guidance。"
-        "一次只提出一个简短、具体的问题；问题应从新的角度检查理解，例如边界、循环关系或真实应用场景，"
+        "每次先用一句话回应学习者刚刚教了什么，再只提出一个简短、具体的问题；问题应从其讲解中自然生长出来，"
+        "例如继续确认题意、输入输出、边界、循环关系或真实应用场景，"
         "不要在同一轮同时问多个情形，也不要用‘我也懂了’代替对学习者的回应；当 ready_for_code 为 true 时停止追问，让系统自动调用 generate_buggy_attempt。"
     ),
     fallback_message="你能换一种说法解释这一段吗？",
@@ -108,7 +109,7 @@ _TEACHER_IMPERSONATION_MARKERS = (
     "我也明白了",
     "我也会了",
 )
-_TEACHER_SAFE_PUBLIC_MESSAGE = "我会继续从教师角度检查你的理解；如需同伴提问，系统会单独展示。"
+_TEACHER_SAFE_PUBLIC_MESSAGE = "在教的过程中有任何问题不懂都可以问我，我会从老师的角度直接帮你讲清楚。"
 _STUDENT_ASSESSMENT_RETRY_PROMPT = (
     "服务端约束：当前用户刚刚回复了学生探针，且这是一段具体解释。"
     "本轮必须先调用 assess_teaching_progress，再提出任何新的问题；"
@@ -121,12 +122,15 @@ _DUPLICATE_RESPONSE_RETRY_PROMPT = (
     "不要复述上一轮问题，也不要连续追问同一个问题。"
     "一次只提出一个简短、具体的新问题；如果用户已经回答了上一问，先明确承认这一点。"
 )
+_TEACHER_DUPLICATE_RESPONSE_RETRY_PROMPT = (
+    "服务端约束：你刚才生成的答疑与教师上一条公开回复重复。"
+    "本轮必须针对学习者刚刚提出的当前难点给出新的、直接的解释；"
+    "不要考查学习者，不要反问，不要要求其先说明思路，也不要安排小明介入。"
+)
 _DUPLICATE_RESPONSE_FALLBACK = (
     "我看到你已经回答了上一个问题。请换一个角度，结合一个具体输入例子说明这条规则会产生什么输出？"
 )
-_TEACHER_GENERIC_FALLBACK = (
-    "我先把你的回答落到一个具体检查点上：请用一个输入例子说明这条规则会产生什么输出？"
-)
+_TEACHER_GENERIC_FALLBACK = "在教的过程中有任何问题不懂都可以问我，我会直接帮你解释难点和判断方法。"
 _TEACHER_GENERIC_RESPONSES = frozenset({
     "请继续。",
     "请继续",
@@ -221,6 +225,7 @@ class _ForumRoleContextLoop(_RoleContextLoop):
             step,
             system_prompt_suffix=system_prompt_suffix,
         )
+        decision = self._enforce_role_boundary(decision)
         if isinstance(decision, AgentResult) or not self._is_duplicate_public_reply(
             decision, snapshot
         ):
@@ -234,14 +239,42 @@ class _ForumRoleContextLoop(_RoleContextLoop):
             step,
             system_prompt_suffix=self._append_prompt_suffix(
                 system_prompt_suffix,
-                _DUPLICATE_RESPONSE_RETRY_PROMPT,
+                (
+                    _TEACHER_DUPLICATE_RESPONSE_RETRY_PROMPT
+                    if self.role is AgentRole.TEACHER_AGENT
+                    else _DUPLICATE_RESPONSE_RETRY_PROMPT
+                ),
             ),
         )
+        retry_decision = self._enforce_role_boundary(retry_decision)
         if isinstance(retry_decision, AgentResult) or not self._is_duplicate_public_reply(
             retry_decision, snapshot
         ):
             return retry_decision
         return AgentDecision(message=self._duplicate_response_fallback(snapshot))
+
+    def _enforce_role_boundary(
+        self,
+        decision: AgentDecision | AgentResult,
+    ) -> AgentDecision | AgentResult:
+        """Keep Teacher help turns from scheduling or speaking for Xiaoming."""
+        if isinstance(decision, AgentResult) or self.role is not AgentRole.TEACHER_AGENT:
+            return decision
+        tool_calls = [
+            call for call in decision.tool_calls
+            if call.name != "request_student_probe"
+        ]
+        if len(tool_calls) == len(decision.tool_calls):
+            return decision
+        message = decision.message.strip()
+        if not message and not tool_calls:
+            message = _contextual_teacher_fallback(self._active_user_message)
+        return AgentDecision(
+            message=message,
+            tool_calls=tool_calls,
+            goal_status=decision.goal_status,
+            ui_action=decision.ui_action,
+        )
 
     @staticmethod
     def _append_prompt_suffix(current: str, extra: str) -> str:
@@ -290,20 +323,25 @@ class _ForumRoleContextLoop(_RoleContextLoop):
                 for candidate in candidates:
                     if not self._is_duplicate_public_text(candidate, snapshot):
                         return candidate
-        contextual = (
-            _contextual_teacher_fallback(self._active_user_message)
-            if self.role is AgentRole.TEACHER_AGENT
-            else _DUPLICATE_RESPONSE_FALLBACK
-        )
-        candidates = (
-            contextual,
-            _DUPLICATE_RESPONSE_FALLBACK,
-            "这次我换一个角度确认：请指出刚才这个输入对应的实际输出，并说明你的判断依据。",
-        )
+        if self.role is AgentRole.TEACHER_AGENT:
+            candidates = (
+                _contextual_teacher_fallback(self._active_user_message),
+                _TEACHER_GENERIC_FALLBACK,
+                "把你卡住的概念、代码现象或输入输出发给我，我会直接说明原因和处理方法。",
+            )
+        else:
+            candidates = (
+                _DUPLICATE_RESPONSE_FALLBACK,
+                "这次我换一个角度确认：请指出刚才这个输入对应的实际输出，并说明你的判断依据。",
+            )
         for candidate in candidates:
             if not self._is_duplicate_public_text(candidate, snapshot):
                 return candidate
-        return "我们先换一个新例子：请说明另一个输入下程序会输出什么，以及原因。"
+        return (
+            _TEACHER_GENERIC_FALLBACK
+            if self.role is AgentRole.TEACHER_AGENT
+            else "我们先换一个新例子：请说明另一个输入下程序会输出什么，以及原因。"
+        )
 
     def _sanitize_response(self, value: Any) -> str:
         response = super()._sanitize_response(value)
@@ -889,6 +927,12 @@ class _ForumRoleContextLoop(_RoleContextLoop):
             return False
         if input_kind == "intervention":
             return True
+        # The learner may already have started teaching from the assignment
+        # opening shown in Xiaoming's panel.  Use that concrete explanation
+        # as evidence and ask a follow-up from it instead of replaying a
+        # generic "teach me" opener.
+        if _is_concrete_explanation(str(user_message or "")):
+            return False
         if isinstance(snapshot.state.student_probe_intent, Mapping):
             return True
         pending = snapshot.state.pending_probe
@@ -897,8 +941,6 @@ class _ForumRoleContextLoop(_RoleContextLoop):
         # A concrete answer may come from a legacy session whose pending probe
         # predates the question field.  Let the normal assessment path consume
         # it instead of replacing the answer with a new opening question.
-        if _is_concrete_explanation(str(user_message or "")):
-            return False
         return not _looks_like_probe_answer(str(user_message or ""))
 
     def _needs_assessment_retry(
@@ -1633,7 +1675,7 @@ def _is_generic_teacher_response(value: str) -> bool:
 
 
 def _contextual_teacher_fallback(user_message: Any) -> str:
-    """Make degraded-mode Teacher replies acknowledge the current answer.
+    """Make degraded-mode Teacher replies answer instead of testing the learner.
 
     The fallback is used when the model service is unavailable or returns a
     generic continuation.  It must still feel like a response to the newest
@@ -1646,17 +1688,17 @@ def _contextual_teacher_fallback(user_message: Any) -> str:
     lowered = compact.casefold()
     if "null" in lowered or "空" in compact:
         return (
-            f"你提到“{compact}”。这里先区分一个容易混淆的点："
-            "是完全没有输出，还是打印了字面量 null？请结合实际运行结果说明。"
+            f"你问到“{compact}”。这里要区分：没有任何有效结果时，程序通常是不输出数据项，"
+            "而不是打印字面量 null；是否保留换行要以题目的输出格式为准。"
         )
     if "0" in compact or "零" in compact:
         return (
-            f"你提到“{compact}”。先把这个边界说清楚：输入为 0 时程序实际输出什么？"
-            "请说明这个输出和‘没有项’之间的关系。"
+            f"你问到“{compact}”。判断输入为 0 的边界时，先看 0 表示的是数量还是数据值；"
+            "如果表示要生成的项数，那么 0 意味着没有数据项需要输出，同时要避免访问第一项。"
         )
     return (
-        f"我看到你刚才说的是“{compact}”。先确认一个具体点："
-        "对这个输入，程序实际输出什么？请同时说明为什么。"
+        f"我看到你卡在“{compact}”。可以先把它拆成三部分：题目要求的输入是什么、"
+        "这一处规则怎样处理输入、最终应得到什么输出；沿着这条链逐步检查，就能定位难点。"
     )
 
 
@@ -1686,7 +1728,7 @@ def _teacher_help_fallback(
             "最后对应到输出或状态变化。可以先用一个最小输入逐步跟踪，而不是只记结论。"
         )
     prefix = f"你刚才说“{compact}”，说明你已经注意到题目的输入和输出；" if compact else ""
-    return f"{prefix}这里先补充一个关键知识点：{explanation}现在请你用自己的话说明这个例子为什么这样处理。"
+    return f"{prefix}这里先补充一个关键知识点：{explanation}理解后可以回到右侧，继续把这一点教给小明。"
 
 
 def _replace_student_self_reference(response: str, learner_name: str) -> str:

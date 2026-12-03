@@ -31,7 +31,7 @@
         solutionSortable: null,
         // Stage 3
         forumHistory: [],
-        forumTargetRole: 'teacher_agent',
+        forumTargetRole: 'student_agent',
         forumReplyContext: null,
         forumReplyEventId: null,
         forumCoverageSummary: null,
@@ -1763,7 +1763,7 @@
                 target_role: 'user',
                 message_kind: 'agent_message',
                 visibility: 'public',
-                content: '老师会在这里公开解释你的问题，并在需要时引导出新的追问。',
+                content: '在教的过程中有任何问题不懂都可以问我。',
             }, { persist: false });
         }
         if (counts.student_agent === 0) {
@@ -1775,7 +1775,7 @@
                 target_role: 'user',
                 message_kind: 'agent_message',
                 visibility: 'public',
-                content: '小明会在这里公开提问、追问，并在理解达标后给出需要你修复的错误代码。',
+                content: '我想先从理解题目开始。你能先用自己的话告诉我，这道题要解决什么问题吗？',
             }, { persist: false });
         }
         teacherContainer.scrollTop = teacherContainer.scrollHeight;
@@ -2304,7 +2304,7 @@
 
     function applyRestoredForumState(rawState, rawGoal = null) {
         const defaultState = {
-            target_role: 'teacher_agent',
+            target_role: 'student_agent',
             reply_to_event_id: null,
             coverage_summary: defaultCoverageSummary(),
         };
@@ -2325,7 +2325,7 @@
     }
 
     function chooseRestoredForumComposerState(source) {
-        const serverTargetRole = normalizeForumTargetRole(source.target_role || 'teacher_agent');
+        const serverTargetRole = normalizeForumTargetRole(source.target_role || 'student_agent');
         const serverReplyEventId = validateRestorableForumReplyEventId(optionalString(source.reply_to_event_id));
         if (serverReplyEventId) {
             return {
@@ -2341,7 +2341,7 @@
         }
         if (serverTargetRole === 'auto') {
             return {
-                target_role: 'teacher_agent',
+                target_role: 'student_agent',
                 reply_to_event_id: null,
             };
         }

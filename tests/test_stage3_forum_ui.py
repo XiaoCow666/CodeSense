@@ -85,13 +85,15 @@ def test_stage3_keeps_current_goal_and_guide_features_around_the_dual_panels():
 def test_each_stage3_composer_sends_to_its_fixed_agent_without_auto_selection():
     assert "sendForumMessage({targetRole:'teacher_agent'})" in ARENA_TEMPLATE
     assert "sendForumMessage({targetRole:'student_agent'})" in ARENA_TEMPLATE
-    assert "forumTargetRole: 'teacher_agent'" in THINKING_JS
+    assert "forumTargetRole: 'student_agent'" in THINKING_JS
     assert "const targetRole = requestedRole === 'student_agent' ? 'student_agent' : 'teacher_agent';" in THINKING_JS
     assert "function forumInputForRole(role)" in THINKING_JS
     assert "function forumSendButtonForRole(role)" in THINKING_JS
     assert "document.querySelectorAll('.stage3-agent-chat[data-agent-role]')" in THINKING_JS
     assert "id=\"forum-target-auto\"" not in ARENA_TEMPLATE
     assert "按当前内容决定谁先回应" not in ARENA_TEMPLATE
+    assert "在教的过程中有任何问题不懂都可以问我。" in THINKING_JS
+    assert "这道题要解决什么问题吗？" in THINKING_JS
 
 
 def test_send_forum_message_posts_only_the_public_routing_payload():
