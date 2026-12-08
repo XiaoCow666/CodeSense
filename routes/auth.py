@@ -46,6 +46,7 @@ from services.email_verification import (
     revoke_email_verification_token,
     send_email_verification_email,
 )
+from services.security_rate_limit import consume_security_limit
 from utils.auth import redirect_if_logged_in
 
 auth = Blueprint('auth', __name__)
@@ -54,6 +55,42 @@ PASSWORD_RESET_NOTICE = (
     '如果账号存在且已绑定邮箱，系统会发送重置链接；'
     '若未收到邮件，请检查垃圾邮件或联系管理员。'
 )
+
+
+def _rate_limit_response(retry_after):
+    retry_after = max(1, int(retry_after or 1))
+    response = current_app.make_response((render_template(
+        '429.html',
+        retry_after=retry_after,
+    ), 429))
+    response.headers['Retry-After'] = str(retry_after)
+    return response
+
+
+def _consume_auth_limit(scope, identity, *, limit_key, window_key):
+    allowed, retry_after = consume_security_limit(
+        scope,
+        identity,
+        limit=current_app.config[limit_key],
+        window_seconds=current_app.config[window_key],
+    )
+    if allowed:
+        return None
+    current_app.logger.warning(
+        '安全限流触发 - scope=%s IP=%s',
+        scope,
+        request.remote_addr,
+    )
+    return _rate_limit_response(retry_after)
+
+
+def _self_service_limit(scope):
+    return _consume_auth_limit(
+        scope,
+        request.remote_addr or 'unknown',
+        limit_key='AUTH_SELF_SERVICE_LIMIT',
+        window_key='AUTH_SELF_SERVICE_WINDOW_SECONDS',
+    )
 
 
 def _establish_login_session(user, source=None):
@@ -154,6 +191,14 @@ def login():
             flash('登录成功！', 'success')
             return redirect(url_for('main.home'))
         else:
+            limited = _consume_auth_limit(
+                'login-failure',
+                f'{request.remote_addr or "unknown"}:{username.lower()}',
+                limit_key='AUTH_LOGIN_FAILURE_LIMIT',
+                window_key='AUTH_LOGIN_FAILURE_WINDOW_SECONDS',
+            )
+            if limited is not None:
+                return limited
             current_app.logger.warning(f"登录失败 - 用户名: {username}, IP: {request.remote_addr}, 原因: {'用户不存在' if not user else '密码错误'}")
             flash('用户名或密码错误，请重试！', 'danger')
     login_message = SystemConfig.get_value('login_message', '欢迎登录 CodeSense 酷森思')
@@ -167,6 +212,9 @@ def forgot_password():
     """申请密码重置链接，不向外暴露账号是否存在。"""
     form = PasswordResetRequestForm()
     if form.validate_on_submit():
+        limited = _self_service_limit('password-reset-request')
+        if limited is not None:
+            return limited
         user = find_user_by_identifier(form.identifier.data)
         if user and user.email and not has_recent_reset_request(user):
             raw_token = None
@@ -243,6 +291,15 @@ def demo_login(role):
         flash('该演示入口不可用，请返回登录页重试。', 'warning')
         return redirect(url_for('auth.login'))
 
+    limited = _consume_auth_limit(
+        'demo-login',
+        request.remote_addr or 'unknown',
+        limit_key='DEMO_LOGIN_LIMIT',
+        window_key='DEMO_LOGIN_WINDOW_SECONDS',
+    )
+    if limited is not None:
+        return limited
+
     run = None
     try:
         run = create_demo_run(role)
@@ -289,6 +346,9 @@ def register():
     
     form = RegistrationForm()
     if form.validate_on_submit():
+        limited = _self_service_limit('roster-registration')
+        if limited is not None:
+            return limited
         username = form.username.data
         student_id = (form.student_id.data or '').strip()
         email = (form.email.data or '').strip().lower() or None
@@ -401,6 +461,9 @@ def register_email():
 
     form = EmailRegistrationForm()
     if form.validate_on_submit():
+        limited = _self_service_limit('email-registration')
+        if limited is not None:
+            return limited
         username = (form.username.data or '').strip()
         email = (form.email.data or '').strip().lower()
         full_name = (form.full_name.data or '').strip() or username
@@ -526,6 +589,9 @@ def resend_verification():
         form.email.data = (request.args.get('email') or '').strip().lower()
 
     if form.validate_on_submit():
+        limited = _self_service_limit('verification-resend')
+        if limited is not None:
+            return limited
         email = (form.email.data or '').strip().lower()
         user = User.query.filter(db.func.lower(User.email) == email).first()
         raw_token = None
@@ -593,6 +659,9 @@ def register_teacher(token):
     form.class_name.label.text = ''
 
     if form.validate_on_submit():
+        limited = _self_service_limit('teacher-invite-registration')
+        if limited is not None:
+            return limited
         username = form.username.data
         teacher_id = (form.student_id.data or '').strip()
         email = (form.email.data or '').strip().lower() or None

@@ -57,6 +57,17 @@ class DemoDatabaseLifecycleTestCase(unittest.TestCase):
             self.assertEqual(User.query.count(), formal_users_before)
             destroy_demo_run(run.run_id)
 
+    def test_default_demo_root_is_local_to_the_current_checkout(self):
+        expected_root = (
+            Path(demo_database.__file__).resolve().parents[1]
+            / 'instance'
+            / 'demo-runs'
+        ).resolve()
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('CODESENSE_DEMO_RUN_ROOT', None)
+            self.assertEqual(demo_database._demo_root(), expected_root)
+
     def test_destroying_one_run_does_not_remove_another_run(self):
         with self.app.app_context():
             first = create_demo_run('student')

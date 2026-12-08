@@ -72,6 +72,8 @@ TEACHER_SPEC = AgentSpec(
         "上下文中的 interaction_profile 是根据最近用户回复生成的确定性互动信号；必须遵守其中的 guidance。"
         "当 input_kind 为 teacher_help 时，说明学习者刚刚无法回答小明的问题；此轮必须先讲清缺失知识，"
         "最好给一个具体输入例子，不得只把问题原样抛回给学习者。"
+        "当上下文 validation_only 为 true 时，当前任务是验证 proposed_approach 能否编程实现；"
+        "答疑必须围绕这条思路的步骤、正确性、复杂度和边界，不要擅自替换成标准解法。"
         "只有在工具返回的服务端条件满足时才调用 complete_goal。"
     ),
     fallback_message="在教的过程中有任何问题不懂都可以问我。",
@@ -93,10 +95,13 @@ STUDENT_SPEC = AgentSpec(
         "如果学习者对小明的问题表示不会、不懂、答不完整或继续提问，不要重复同一个问题，"
         "交由老师补充缺失知识；只有学习者给出具体解释后，才调用 assess_teaching_progress。"
         "不要重复已经问过的问题；应按 pending_probe 的概念和维度切换到下一个尚未覆盖的检查。"
+        "当上下文 validation_only 为 true 时，围绕 proposed_approach 逐步确认核心步骤、正确性依据、"
+        "复杂度和边界情况，目的是判断这条思路是否能编程实现；不要直接生成或要求修复代码。"
         "上下文中的 interaction_profile 是根据最近用户回复生成的确定性互动信号；必须遵守其中的 guidance。"
         "每次先用一句话回应学习者刚刚教了什么，再只提出一个简短、具体的问题；问题应从其讲解中自然生长出来，"
         "例如继续确认题意、输入输出、边界、循环关系或真实应用场景，"
-        "不要在同一轮同时问多个情形，也不要用‘我也懂了’代替对学习者的回应；当 ready_for_code 为 true 时停止追问，让系统自动调用 generate_buggy_attempt。"
+        "不要在同一轮同时问多个情形，也不要用‘我也懂了’代替对学习者的回应；"
+        "非 validation_only 路线在 ready_for_code 为 true 时停止追问，让系统自动调用 generate_buggy_attempt。"
     ),
     fallback_message="你能换一种说法解释这一段吗？",
 )
@@ -1133,6 +1138,11 @@ class DualFeynmanRuntime:
         self.callbacks = callbacks
         self.memory = callbacks.memory_store()
         self.tools = callbacks.tool_registry()
+        if str(getattr(session, "learning_path", "") or "") in {"reference_32", "custom_32"}:
+            unregister = getattr(self.tools, "unregister", None)
+            if callable(unregister):
+                unregister("generate_buggy_attempt")
+                unregister("evaluate_fix")
         self.learner_name = _resolve_learner_name(session)
         self.specs = {TEACHER_SPEC.role: TEACHER_SPEC, STUDENT_SPEC.role: STUDENT_SPEC}
 
@@ -1158,7 +1168,15 @@ class DualFeynmanRuntime:
             input_kind=input_kind,
             event_metadata=event_metadata,
         )
-        if role is AgentRole.STUDENT_AGENT and result.error_code == "READY_FOR_CODE_REQUIRED":
+        validation_only = str(getattr(self.session, "learning_path", "") or "") in {
+            "reference_32",
+            "custom_32",
+        }
+        if (
+            role is AgentRole.STUDENT_AGENT
+            and result.error_code == "READY_FOR_CODE_REQUIRED"
+            and not validation_only
+        ):
             auto_request_id = f"{request_id}:generate_buggy_attempt"
             inbound_parent_request_id = (
                 event_metadata.get("parent_request_id")
@@ -1394,6 +1412,12 @@ class DualFeynmanRuntime:
             "interaction_profile": build_interaction_profile(
                 snapshot.student_messages
             ).to_prompt_dict(),
+            "learning_path": str(getattr(self.session, "learning_path", "") or "undecided"),
+            "validation_only": str(getattr(self.session, "learning_path", "") or "")
+            in {"reference_32", "custom_32"},
+            "proposed_approach": str(
+                getattr(self.session, "proposed_approach", "") or ""
+            )[:10000],
         }
         if role is AgentRole.TEACHER_AGENT:
             return {

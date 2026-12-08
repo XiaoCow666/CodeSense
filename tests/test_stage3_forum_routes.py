@@ -225,8 +225,54 @@ def test_stage3_progress_keeps_server_high_water_and_retains_invalid_messages(st
         second_goal = thinking_routes._stage3_user_goal(session_id)
         db.session.commit()
         saved = db.session.get(ThinkingSession, session_id)
-        assert second_goal["progress_percent"] == 75
-        assert saved.stage3_progress_high_water == 75
+        assert second_goal["progress_percent"] == 78
+        assert saved.stage3_progress_high_water == 78
+
+
+def test_valid_messages_raise_progress_even_when_only_one_agent_is_used(stage3_forum_context):
+    app, _, session_id, _ = stage3_forum_context
+    started = datetime(2026, 12, 6, 8, 0, 0)
+    assessment = {
+        "source": thinking_routes.ASSESSMENT_SOURCE,
+        "version": thinking_routes.ASSESSMENT_VERSION,
+        "valid_message": True,
+        "valid_question": False,
+        "reason": "relevant_explanation",
+        "intent": "explain_concept",
+    }
+
+    with app.app_context():
+        for index, message in enumerate((
+            "我会先读取输入，再用循环逐项更新当前结果。",
+            "循环结束后输出最终结果，并单独检查输入为零的边界。",
+        ), start=1):
+            db.session.add(ThinkingStageLog(
+                session_id=session_id,
+                stage=3,
+                event_type="agent_user_message",
+                role="student",
+                content=message,
+                metadata_json=json.dumps({
+                    "request_id": f"one-agent-valid-{index}",
+                    "target_role": "student_agent",
+                    "engagement_assessment": assessment,
+                }),
+                # Keep both turns at the same timestamp so this assertion
+                # isolates the per-valid-message increment from active-time
+                # progress. Their database ids still provide stable order.
+                created_at=started,
+            ))
+            db.session.commit()
+
+            goal = thinking_routes._stage3_user_goal(session_id)
+            db.session.commit()
+            assert goal["progress_percent"] == index
+            assert goal["status"] == "in_progress"
+
+        saved = db.session.get(ThinkingSession, session_id)
+        assert saved.stage3_progress_high_water == 2
+        assert saved.stage3_completed is False
+        assert saved.status == "in_progress"
 
 
 def test_four_effective_questions_complete_stage_three_and_the_session(stage3_forum_context):

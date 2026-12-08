@@ -34,6 +34,7 @@ from utils.upload_safety import UploadValidationError, validate_upload
 from services.ai_evaluator import AIEvaluator
 from services.api_keys import api_keys  # 导入 API 密钥管理器
 from services.demo_database import current_demo_run_id
+from services.direct_code_path import complete_direct_code_session_for_submission
 from services.action_center import build_action_center
 from services.knowledge_rag import (
     MAX_EVIDENCE,
@@ -87,6 +88,7 @@ from tasks.submission_queue import (
 )
 import json
 import os
+import re
 from datetime import datetime
 
 api = Blueprint('api', __name__, url_prefix='/api')
@@ -859,8 +861,9 @@ def submit_code():
         
         # The inline endpoint keeps its legacy scoring contract. Sandbox evidence
         # is collected independently so an AI outage cannot erase it.
+        sandbox_result = None
         try:
-            observe_submission_sandbox(
+            sandbox_result = observe_submission_sandbox(
                 submission_id, assignment_id, code, run_id="inline", language=language,
             )
         except Exception:
@@ -881,11 +884,16 @@ def submit_code():
             submission.score = normalize_evaluation_score(score, scale=100)
             submission.feedback = feedback
             submission.status = 'evaluated'
+            if sandbox_result is not None:
+                submission.sandbox_status = sandbox_result["status"]
+                submission.sandbox_passed = sandbox_result["passed"]
+                submission.sandbox_total = sandbox_result["total"]
+                submission.sandbox_detail = json.dumps(
+                    sandbox_result["details"], ensure_ascii=False
+                )
+            complete_direct_code_session_for_submission(submission)
             
             # 检查是否有AI反馈
-            import re
-            import json
-            
             # 尝试从评估结果中提取AI反馈
             if isinstance(feedback, str) and ('{' in feedback or '}' in feedback):
                 try:
@@ -1067,6 +1075,12 @@ def get_programming_guidance():
         if not can_access_assignment(assignment, current_user):
             return error_response("您无权访问此作业", 403)
 
+        # Streaming responses are iterated after the request context may have
+        # torn down its SQLAlchemy session. Copy the bounded scalar fields the
+        # generator needs instead of retaining a detached ORM object.
+        assignment_title = assignment.title
+        assignment_description = assignment.description
+
         turn_id = _start_api_turn(
             data, student_id=current_user.student_id, assignment_id=assignment_id,
             channel="programming_guidance", code=code, language=language,
@@ -1089,8 +1103,8 @@ def get_programming_guidance():
                     try:
                         for chunk in generate_guidance_stream(
                             code=code,
-                            assignment_title=assignment.title,
-                            assignment_description=assignment.description,
+                            assignment_title=assignment_title,
+                            assignment_description=assignment_description,
                             language=language,
                         ):
                             if not chunk:
@@ -1126,8 +1140,8 @@ def get_programming_guidance():
             # 生成编程指导
             guidance_text = generate_guidance(
                 code=code,
-                assignment_title=assignment.title,
-                assignment_description=assignment.description,
+                assignment_title=assignment_title,
+                assignment_description=assignment_description,
                 language=language
             )
             
@@ -1234,6 +1248,9 @@ def ask_question():
         if not can_access_assignment(assignment, current_user):
             return error_response("您无权访问此作业", 403)
 
+        assignment_title = assignment.title
+        assignment_description = assignment.description
+
         knowledge_retrieval = _retrieve_knowledge_context(assignment_id, question)
         public_knowledge_retrieval = build_public_knowledge_retrieval(
             knowledge_retrieval
@@ -1316,8 +1333,8 @@ def ask_question():
                         for chunk in generate_answer_to_question_stream(
                             code=code,
                             question=question,
-                            assignment_title=assignment.title,
-                            assignment_description=assignment.description,
+                            assignment_title=assignment_title,
+                            assignment_description=assignment_description,
                             language=language,
                             knowledge_context=knowledge_prompt_context,
                         ):
@@ -1392,8 +1409,8 @@ def ask_question():
             answer = generate_answer_to_question(
                 code=code,
                 question=question,
-                assignment_title=assignment.title,
-                assignment_description=assignment.description,
+                assignment_title=assignment_title,
+                assignment_description=assignment_description,
                 language=language,
                 knowledge_context=knowledge_prompt_context,
             )

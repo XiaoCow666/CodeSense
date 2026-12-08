@@ -22,6 +22,7 @@ from flask import (
     render_template,
     request,
     session,
+    url_for,
 )
 from flask_login import current_user
 from sqlalchemy.exc import IntegrityError
@@ -51,7 +52,6 @@ from utils.agents.orchestrator import Stage3Orchestrator
 from services.demo_experience import (
     DEMO_STUDENT_ID,
     is_demo_guided_assignment,
-    is_demo_guided_session,
     ensure_demo_guided_preset,
 )
 from services.demo_database import current_demo_run_id, is_active_demo_run
@@ -75,6 +75,61 @@ from services.stage3_engagement import (
 )
 
 thinking = Blueprint('thinking', __name__, url_prefix='/thinking')
+
+LEARNING_PATH_UNDECIDED = 'undecided'
+LEARNING_PATH_GUIDED = 'guided_123'
+LEARNING_PATH_REFERENCE = 'reference_32'
+LEARNING_PATH_CUSTOM = 'custom_32'
+ADAPTIVE_LEARNING_PATHS = frozenset({LEARNING_PATH_REFERENCE})
+DIRECT_CODE_LEARNING_PATHS = frozenset({LEARNING_PATH_CUSTOM})
+VALID_LEARNING_PATHS = frozenset({
+    LEARNING_PATH_UNDECIDED,
+    LEARNING_PATH_GUIDED,
+    *ADAPTIVE_LEARNING_PATHS,
+    *DIRECT_CODE_LEARNING_PATHS,
+})
+
+
+def _learning_path(thinking_session) -> str:
+    value = str(getattr(thinking_session, 'learning_path', '') or '').strip()
+    return value if value in VALID_LEARNING_PATHS else LEARNING_PATH_UNDECIDED
+
+
+def _uses_adaptive_32_path(thinking_session) -> bool:
+    return _learning_path(thinking_session) in ADAPTIVE_LEARNING_PATHS
+
+
+def _uses_direct_code_path(thinking_session) -> bool:
+    return _learning_path(thinking_session) in DIRECT_CODE_LEARNING_PATHS
+
+
+def _reference_approach(preset) -> str:
+    summary = str(getattr(preset, 'algorithm_summary', '') or '').strip()
+    if summary:
+        return summary[:10000]
+    getter = getattr(preset, 'get_key_steps', None)
+    key_steps = getter() if callable(getter) else []
+    steps = [str(item).strip() for item in (key_steps or []) if str(item).strip()]
+    if steps:
+        return ('建议按以下关键步骤推进：' + ' → '.join(steps))[:10000]
+    return '先明确输入和输出，再拆分核心处理步骤，最后检查边界情况和结果输出。'
+
+
+def _learning_path_payload(thinking_session, preset=None) -> dict:
+    if _uses_adaptive_32_path(thinking_session):
+        stage_order = [3, 2]
+    elif _uses_direct_code_path(thinking_session):
+        stage_order = [2]
+    else:
+        stage_order = [1, 2, 3]
+    return {
+        'learning_path': _learning_path(thinking_session),
+        'proposed_approach': str(
+            getattr(thinking_session, 'proposed_approach', '') or ''
+        )[:10000],
+        'reference_approach': _reference_approach(preset) if preset else '',
+        'stage_order': stage_order,
+    }
 
 
 def _extract_stage3_message(data: dict) -> str:
@@ -217,9 +272,18 @@ def _stage3_forum_history(session_id: int):
 _STAGE3_TEACHER_WELCOME = '在教的过程中有任何问题不懂都可以问我。'
 
 
-def _stage3_initial_student_question(assignment) -> str:
-    """Let Xiaoming begin from understanding the assignment itself."""
+def _stage3_initial_student_question(assignment, thinking_session=None) -> str:
+    """Let Xiaoming begin from the active learner path."""
     title = str(getattr(assignment, 'title', '') or '').strip() or '这道题'
+    approach = str(
+        getattr(thinking_session, 'proposed_approach', '') or ''
+    ).strip()
+    if thinking_session is not None and _uses_adaptive_32_path(thinking_session) and approach:
+        return sanitize_response(
+            f'你准备先验证《{title}》的这条思路：“{approach[:500]}”。'
+            '请先用自己的话讲清楚它的核心步骤、为什么能得到正确结果，以及你最担心的边界情况；'
+            '我会继续追问，确认这条思路是否真的能编程实现。'
+        )[:1200]
     return sanitize_response(
         f'我想先从理解题目开始。对于《{title}》，你能先用自己的话告诉我，'
         '这道题要解决什么问题吗？'
@@ -272,7 +336,7 @@ def _ensure_stage3_initial_prompts(thinking_session, assignment, preset) -> bool
         ),
         (
             AgentRole.STUDENT_AGENT,
-            _stage3_initial_student_question(assignment),
+            _stage3_initial_student_question(assignment, thinking_session),
             Stage3MessageKind.STUDENT_PROBE,
         ),
     )
@@ -352,10 +416,15 @@ def _stage3_runtime(data: dict):
 
 
 def _stage3_session_is_active(thinking_session) -> bool:
+    if (
+        getattr(thinking_session, 'current_stage', None) != 3
+        or bool(getattr(thinking_session, 'stage3_completed', False))
+        or getattr(thinking_session, 'status', None) != 'in_progress'
+    ):
+        return False
     return (
-        getattr(thinking_session, 'current_stage', None) == 3
-        and bool(getattr(thinking_session, 'stage2_completed', False))
-        and getattr(thinking_session, 'status', None) == 'in_progress'
+        _uses_adaptive_32_path(thinking_session)
+        or bool(getattr(thinking_session, 'stage2_completed', False))
     )
 
 
@@ -375,6 +444,39 @@ def _stage1_session_is_active(thinking_session) -> bool:
     )
 
 
+def _voice_input_guard(session_id):
+    """Allow speech input only for the active first learning stage.
+
+    The browser UI hides speech controls later, but the server must also
+    reject direct calls so Stage 2 and Stage 3 remain keyboard-only.
+    """
+
+    normalized_id = _safe_int(session_id)
+    if normalized_id <= 0:
+        return None, (jsonify({
+            'error': '缺少有效学习会话',
+            'error_code': 'SESSION_REQUIRED',
+        }), 400)
+    thinking_session = db.session.get(ThinkingSession, normalized_id)
+    if not thinking_session or thinking_session.student_id != current_user.student_id:
+        return None, (jsonify({
+            'error': '会话不存在',
+            'error_code': 'SESSION_NOT_FOUND',
+        }), 403)
+    assignment = db.session.get(Assignment, thinking_session.assignment_id)
+    if not assignment or not can_access_assignment(assignment, current_user):
+        return None, (jsonify({
+            'error': '无权访问该作业',
+            'error_code': 'ASSIGNMENT_NOT_ACCESSIBLE',
+        }), 403)
+    if not _stage1_session_is_active(thinking_session):
+        return None, (jsonify({
+            'error': '第二、第三阶段仅支持键盘手打，语音输入已禁用',
+            'error_code': 'HAND_TYPED_INPUT_REQUIRED',
+        }), 409)
+    return thinking_session, None
+
+
 def _stage2_runtime_error_response(error_code: str):
     if error_code == 'INVALID_PAYLOAD':
         return jsonify({'error': '请求数据格式不正确', 'error_code': error_code}), 400
@@ -384,6 +486,11 @@ def _stage2_runtime_error_response(error_code: str):
         return jsonify({'error': '无权访问该作业', 'error_code': error_code}), 403
     if error_code == 'STAGE2_NOT_ACTIVE':
         return jsonify({'error': '当前会话尚不可进行阶段2', 'error_code': error_code}), 409
+    if error_code == 'DIRECT_CODE_SUBMISSION_REQUIRED':
+        return jsonify({
+            'error': '当前路线需要在代码编辑器中提交完整程序',
+            'error_code': error_code,
+        }), 409
     return jsonify({'error': '阶段2题目数据尚未准备好', 'error_code': error_code}), 503
 
 
@@ -399,11 +506,13 @@ def _stage3_runtime_error_response(error_code: str):
 
 def _stage3_completion_is_verified(thinking_session) -> bool:
     if (
-        getattr(thinking_session, 'current_stage', None) != 3
-        or not bool(getattr(thinking_session, 'stage2_completed', False))
+        not bool(getattr(thinking_session, 'stage2_completed', False))
         or not bool(getattr(thinking_session, 'stage3_completed', False))
         or getattr(thinking_session, 'status', None) != 'completed'
     ):
+        return False
+    expected_stage = 2 if _uses_adaptive_32_path(thinking_session) else 3
+    if getattr(thinking_session, 'current_stage', None) != expected_stage:
         return False
     stage_pass_logs = ThinkingStageLog.query.filter_by(
         session_id=thinking_session.id,
@@ -537,6 +646,7 @@ def _run_stage3_forum_turn(ts, runtime, message, request_id, target_role, reply_
     payload['user_goal'] = _stage3_user_goal(ts.id)
     payload['forum_state'] = _stage3_forum_state(ts.id)
     payload['session_lifecycle'] = session_lifecycle_payload(ts)
+    payload.update(_learning_path_payload(ts))
     return payload
 
 
@@ -903,6 +1013,7 @@ def _maybe_complete_stage3_from_engagement(thinking_session, request_id: str):
     completion_event = _stage3_completion_event(thinking_session.id)
     if completion_reasons and _stage3_session_is_active(thinking_session):
         completed_at = dt.utcnow()
+        adaptive_path = _uses_adaptive_32_path(thinking_session)
         if not completion_event:
             _log_event(
                 thinking_session.id,
@@ -919,19 +1030,27 @@ def _maybe_complete_stage3_from_engagement(thinking_session, request_id: str):
                     'effective_question_count': engagement.get('effective_question_count', 0),
                     'active_message_count': engagement.get('active_message_count', 0),
                     'active_seconds': engagement.get('active_seconds', 0),
+                    'learning_path': _learning_path(thinking_session),
+                    'next_stage': 2 if adaptive_path else None,
                 },
             )
         thinking_session.stage3_completed = True
-        thinking_session.status = 'completed'
-        thinking_session.completed_at = thinking_session.completed_at or completed_at
-        if thinking_session.started_at:
-            elapsed = max(0, int((completed_at - thinking_session.started_at).total_seconds()))
-            thinking_session.total_time_seconds = max(
-                int(thinking_session.total_time_seconds or 0),
-                elapsed,
-            )
-        if has_request_context():
-            _record_demo_guided_submission(thinking_session)
+        if adaptive_path:
+            # “有思路”路线只在此确认思路可实现，随后回到阶段2完成程序构建。
+            thinking_session.current_stage = 2
+            thinking_session.status = 'in_progress'
+            thinking_session.completed_at = None
+        else:
+            thinking_session.status = 'completed'
+            thinking_session.completed_at = thinking_session.completed_at or completed_at
+            if thinking_session.started_at:
+                elapsed = max(0, int((completed_at - thinking_session.started_at).total_seconds()))
+                thinking_session.total_time_seconds = max(
+                    int(thinking_session.total_time_seconds or 0),
+                    elapsed,
+                )
+            if has_request_context():
+                _record_demo_guided_submission(thinking_session)
         db.session.commit()
         completion_event = _stage3_completion_event(thinking_session.id)
 
@@ -987,7 +1106,11 @@ def _stage3_user_goal(session_id: int, preset=None):
         coverage_summary=coverage_summary,
         phase=snapshot.state.phase,
         state_status=snapshot.state.status,
-        session_status=getattr(thinking_session, 'status', 'in_progress'),
+        session_status=(
+            'completed'
+            if bool(getattr(thinking_session, 'stage3_completed', False))
+            else getattr(thinking_session, 'status', 'in_progress')
+        ),
         code_review_status=snapshot.state.code_review_status,
         min_coverage=min_coverage,
         engagement_summary=engagement_summary,
@@ -1002,6 +1125,16 @@ def _stage3_user_goal(session_id: int, preset=None):
         thinking_session.stage3_progress_high_water = highest_progress
         db.session.flush()
     goal['progress_percent'] = highest_progress
+    if _uses_adaptive_32_path(thinking_session):
+        goal['title'] = '验证所选思路能否编程实现'
+        goal['description'] = (
+            '围绕核心步骤、正确性和边界情况完成问答；验证通过后进入阶段二编程交卷。'
+        )
+        if goal.get('status') == 'complete':
+            goal['next_action'] = '思路已经通过问答验证，下一步进入阶段二完成程序构建与校验。'
+        for step in goal.get('steps', []):
+            if isinstance(step, dict) and step.get('id') == 'complete':
+                step['label'] = '确认所选思路可以编程实现'
     return goal
 
 
@@ -1010,6 +1143,7 @@ def _stage3_payload_with_goal(payload, thinking_session, runtime=None):
     result = dict(payload or {})
     result['user_goal'] = _stage3_user_goal(thinking_session.id)
     result['session_lifecycle'] = session_lifecycle_payload(thinking_session)
+    result.update(_learning_path_payload(thinking_session))
     return result
 
 
@@ -1275,6 +1409,10 @@ def arena(assignment_id):
                            assignment=assignment,
                            preset_status=preset_status,
                            existing_session=existing_session,
+                           debug_tools_enabled=(
+                               (current_app.debug or current_app.testing)
+                               and _request_is_local()
+                           ),
                            is_demo_experience=(
                                current_user.student_id == DEMO_STUDENT_ID
                                and is_demo_guided_assignment(assignment)
@@ -1343,7 +1481,22 @@ def start_session():
                 existing = ThinkingSession.query.filter_by(attempt_id=attempt.id).one()
 
         if existing:
-            if existing.current_stage == 3 and existing.stage2_completed:
+            if (
+                _learning_path(existing) == LEARNING_PATH_UNDECIDED
+                and (
+                    existing.current_stage != 1
+                    or bool(existing.stage1_description)
+                    or bool(existing.stage2_completed)
+                    or bool(existing.stage3_completed)
+                )
+            ):
+                # 历史会话都来自原有 1→2→3 流程，恢复时显式归入普通路线。
+                existing.learning_path = LEARNING_PATH_GUIDED
+            if _uses_direct_code_path(existing) and existing.status == 'in_progress':
+                # 旧版本曾把自定义思路送入阶段3；恢复时按新规则直接交卷。
+                existing.current_stage = 2
+                existing.stage3_completed = False
+            if _stage3_session_is_active(existing):
                 _maybe_complete_stage3_from_engagement(
                     existing,
                     f'stage3-resume:{existing.id}',
@@ -1471,7 +1624,8 @@ def start_session():
                 'teacher_history': teacher_history,
                 'student_history': student_history,
                 'buggy_code_info': buggy_code_info,
-                'preset': _serialize_preset(preset)
+                'preset': _serialize_preset(preset),
+                **_learning_path_payload(existing, preset),
             })
 
         db.session.commit()
@@ -1496,7 +1650,8 @@ def start_session():
             'teacher_history': [],
             'student_history': [],
             'buggy_code_info': None,
-            'preset': _serialize_preset(preset)
+            'preset': _serialize_preset(preset),
+            **_learning_path_payload(new_session, preset),
         })
 
     except LearningCaptureConflict:
@@ -1506,6 +1661,144 @@ def start_session():
         db.session.rollback()
         current_app.logger.exception('创建学习会话失败')
         return jsonify({'error': '创建会话失败，请稍后重试'}), 500
+
+
+@thinking.route('/api/learning-path', methods=['POST'])
+@login_required
+@student_required
+def select_learning_path():
+    """Choose the persisted 1→2→3 or adaptive 3→2 learning route."""
+    try:
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({'error': '请求数据格式不正确'}), 400
+        session_id = _safe_int(data.get('session_id'))
+        requested_path = str(data.get('learning_path') or '').strip()
+        if requested_path not in {
+            LEARNING_PATH_GUIDED,
+            LEARNING_PATH_REFERENCE,
+            LEARNING_PATH_CUSTOM,
+        }:
+            return jsonify({
+                'error': '学习路线无效',
+                'error_code': 'LEARNING_PATH_INVALID',
+            }), 400
+
+        thinking_session = ThinkingSession.query.filter_by(
+            id=session_id,
+        ).with_for_update().one_or_none()
+        if not thinking_session or thinking_session.student_id != current_user.student_id:
+            return jsonify({'error': '会话不存在'}), 403
+        assignment = Assignment.query.get(thinking_session.assignment_id)
+        if not assignment or not can_access_assignment(assignment, current_user):
+            return jsonify({'error': '无权访问该作业'}), 403
+        preset = AssignmentThinkingPreset.query.filter_by(
+            assignment_id=thinking_session.assignment_id,
+        ).first()
+        if not preset or preset.status != 'ready':
+            return jsonify({'error': '学习数据尚未准备好'}), 503
+
+        current_path = _learning_path(thinking_session)
+        if current_path != LEARNING_PATH_UNDECIDED:
+            if current_path != requested_path:
+                return jsonify({
+                    'error': '本次学习路线已经确定；如需更换，请重新开始学习',
+                    'error_code': 'LEARNING_PATH_LOCKED',
+                }), 409
+            payload = {
+                'success': True,
+                'current_stage': thinking_session.current_stage,
+                'session_lifecycle': session_lifecycle_payload(thinking_session),
+                **_learning_path_payload(thinking_session, preset),
+            }
+            if _uses_direct_code_path(thinking_session):
+                payload['redirect_url'] = url_for(
+                    'assignments.submit_code',
+                    assignment_id=thinking_session.assignment_id,
+                )
+            return jsonify(payload)
+
+        if not _stage1_session_is_active(thinking_session) or thinking_session.stage1_description:
+            return jsonify({
+                'error': '学习已经开始，不能再更换路线',
+                'error_code': 'LEARNING_PATH_LOCKED',
+            }), 409
+
+        approach = ''
+        if requested_path == LEARNING_PATH_REFERENCE:
+            approach = _reference_approach(preset)
+        elif requested_path == LEARNING_PATH_CUSTOM:
+            raw_approach = data.get('proposed_approach', '')
+            if not isinstance(raw_approach, str):
+                return jsonify({'error': '思路格式不正确'}), 400
+            approach = raw_approach.strip()
+            if len(approach) < 5:
+                return jsonify({'error': '请至少用5个字说明你的思路'}), 400
+            if len(approach) > 10000:
+                return jsonify({'error': '思路不能超过10000个字符'}), 413
+
+        thinking_session.learning_path = requested_path
+        thinking_session.proposed_approach = approach or None
+        metadata = {
+            'learning_path': requested_path,
+            'stage_order': (
+                [3, 2] if requested_path in ADAPTIVE_LEARNING_PATHS
+                else [2] if requested_path in DIRECT_CODE_LEARNING_PATHS
+                else [1, 2, 3]
+            ),
+        }
+        _log_event(
+            thinking_session.id,
+            1,
+            'learning_path_selected',
+            'student',
+            approach or '从第一阶段开始学习',
+            metadata=metadata,
+        )
+
+        if requested_path in ADAPTIVE_LEARNING_PATHS:
+            thinking_session.stage1_description = approach
+            thinking_session.current_stage = 3
+            thinking_session.stage2_completed = False
+            thinking_session.stage3_completed = False
+            thinking_session.stage3_progress_high_water = 0
+            _ensure_stage3_initial_prompts(thinking_session, assignment, preset)
+        elif requested_path in DIRECT_CODE_LEARNING_PATHS:
+            thinking_session.stage1_description = approach
+            thinking_session.current_stage = 2
+            thinking_session.stage2_completed = False
+            thinking_session.stage3_completed = False
+            thinking_session.stage3_progress_high_water = 0
+
+        db.session.commit()
+        payload = {
+            'success': True,
+            'current_stage': thinking_session.current_stage,
+            'session_lifecycle': session_lifecycle_payload(thinking_session),
+            'forum_history': (
+                _stage3_forum_history(thinking_session.id)
+                if _uses_adaptive_32_path(thinking_session) else []
+            ),
+            'forum_state': (
+                _stage3_forum_state(thinking_session.id)
+                if _uses_adaptive_32_path(thinking_session) else None
+            ),
+            'user_goal': (
+                _stage3_user_goal(thinking_session.id, preset=preset)
+                if _uses_adaptive_32_path(thinking_session) else None
+            ),
+            **_learning_path_payload(thinking_session, preset),
+        }
+        if _uses_direct_code_path(thinking_session):
+            payload['redirect_url'] = url_for(
+                'assignments.submit_code',
+                assignment_id=thinking_session.assignment_id,
+            )
+        return jsonify(payload)
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('选择学习路线失败')
+        return jsonify({'error': '选择学习路线失败，请稍后重试'}), 500
 
 
 # ============================================================
@@ -1537,6 +1830,10 @@ def stage1_submit():
             return jsonify({'error': '会话不存在或无权访问'}), 403
         if not _stage1_session_is_active(ts):
             return jsonify({'error': '当前会话不可进行阶段1', 'error_code': 'STAGE1_NOT_ACTIVE'}), 409
+        if _learning_path(ts) == LEARNING_PATH_UNDECIDED:
+            # Backward-compatible API clients that submit Stage 1 directly use
+            # the original guided route.
+            ts.learning_path = LEARNING_PATH_GUIDED
 
         # 获取预设的关键步骤
         preset = AssignmentThinkingPreset.query.filter_by(assignment_id=ts.assignment_id).first()
@@ -1548,23 +1845,29 @@ def stage1_submit():
         if not assignment or not can_access_assignment(assignment, current_user):
             return jsonify({'error': '无权访问该作业'}), 403
 
+        assignment_title = assignment.title
+        session_student_id = current_user.student_id
+
         def evaluate_submission():
+            active_session = db.session.get(ThinkingSession, session_id)
+            if active_session is None or active_session.student_id != session_student_id:
+                raise RuntimeError('学习会话已失效')
             # AI评判
-            score, feedback = evaluate_description(description, key_steps, assignment.title)
+            score, feedback = evaluate_description(description, key_steps, assignment_title)
 
             # 更新会话
-            ts.stage1_description = description
-            ts.stage1_score = score
+            active_session.stage1_description = description
+            active_session.stage1_score = score
 
             # 记录日志
-            revision = get_annotation_revision(ts.assignment_id)
+            revision = get_annotation_revision(active_session.assignment_id)
             _log_event(session_id, 1, 'description_submit', 'student', description,
                        metadata={'score': score, 'feedback': feedback,
                                  'annotation_revision_id': revision.id})
 
             passed = score >= 50
             if passed:
-                ts.current_stage = 2
+                active_session.current_stage = 2
                 _log_event(session_id, 1, 'stage_pass', 'system', f'阶段1通过，匹配度: {score}分')
 
             db.session.commit()
@@ -1616,6 +1919,9 @@ def stage1_hint():
         if not assignment or not can_access_assignment(assignment, current_user):
             return jsonify({'error': '无权访问该作业'}), 403
         key_steps = preset.get_key_steps() if preset else []
+        assignment_title = assignment.title
+        initial_hint_count = ts.stage1_hint_count
+        session_student_id = current_user.student_id
 
         if wants_sse():
             def stream_hint():
@@ -1629,8 +1935,8 @@ def stage1_hint():
                     for chunk in generate_stage1_hint_stream(
                         description,
                         key_steps,
-                        assignment.title,
-                        ts.stage1_hint_count,
+                        assignment_title,
+                        initial_hint_count,
                     ):
                         if not chunk:
                             continue
@@ -1647,11 +1953,14 @@ def stage1_hint():
                     hint = sanitize_response(''.join(chunks)) or (
                         '建议分三步描述：1. 定义所需变量并读取输入；2. 遍历数据进行核心逻辑判断；3. 打印最终结果。'
                     )
-                    ts.stage1_hint_count += 1
+                    active_session = db.session.get(ThinkingSession, session_id)
+                    if active_session is None or active_session.student_id != session_student_id:
+                        raise RuntimeError('学习会话已失效')
+                    active_session.stage1_hint_count += 1
                     hint_event = _log_event(
                         session_id, 1, 'hint_request', 'student', description,
-                        metadata={'hint': hint, 'hint_count': ts.stage1_hint_count,
-                                  'hint_level': ts.stage1_hint_count},
+                        metadata={'hint': hint, 'hint_count': active_session.stage1_hint_count,
+                                  'hint_level': active_session.stage1_hint_count},
                     )
                     db.session.commit()
                     yield sse_event({
@@ -1659,7 +1968,7 @@ def stage1_hint():
                         'done': True,
                         'content': hint,
                         'hint': hint,
-                        'hint_count': ts.stage1_hint_count,
+                        'hint_count': active_session.stage1_hint_count,
                         'hint_event_id': hint_event.id,
                     })
                 except Exception as stream_error:
@@ -1673,7 +1982,7 @@ def stage1_hint():
 
             return sse_response(stream_hint())
 
-        hint = generate_stage1_hint(description, key_steps, assignment.title, ts.stage1_hint_count)
+        hint = generate_stage1_hint(description, key_steps, assignment_title, ts.stage1_hint_count)
 
         # 更新提示计数
         ts.stage1_hint_count += 1
@@ -1724,6 +2033,8 @@ def stage2_verify():
             return _stage2_runtime_error_response('SESSION_NOT_FOUND')
         if not _stage2_session_is_active(ts):
             return _stage2_runtime_error_response('STAGE2_NOT_ACTIVE')
+        if _uses_direct_code_path(ts):
+            return _stage2_runtime_error_response('DIRECT_CODE_SUBMISSION_REQUIRED')
 
         preset = AssignmentThinkingPreset.query.filter_by(assignment_id=ts.assignment_id).first()
         quiz_steps = preset.get_quiz_steps() if preset else []
@@ -1787,9 +2098,28 @@ def stage2_verify():
             )
             if passed:
                 ts.stage2_completed = True
-                ts.current_stage = 3
                 _log_event(session_id, 2, 'stage_pass', 'system', '逐步构建程序验证通过')
-                _ensure_stage3_initial_prompts(ts, assignment, preset)
+                if _uses_adaptive_32_path(ts) and ts.stage3_completed:
+                    completed_at = dt.utcnow()
+                    ts.current_stage = 2
+                    ts.status = 'completed'
+                    ts.completed_at = ts.completed_at or completed_at
+                    if ts.started_at:
+                        elapsed = max(0, int((completed_at - ts.started_at).total_seconds()))
+                        ts.total_time_seconds = max(int(ts.total_time_seconds or 0), elapsed)
+                    _log_event(
+                        session_id,
+                        2,
+                        'session_complete',
+                        'system',
+                        '思路验证与程序构建均已完成',
+                        metadata={'learning_path': _learning_path(ts), 'validated': True},
+                    )
+                    if has_request_context():
+                        _record_demo_guided_submission(ts)
+                else:
+                    ts.current_stage = 3
+                    _ensure_stage3_initial_prompts(ts, assignment, preset)
             else:
                 _log_event(
                     session_id, 2, 'verify_fail', 'system', '验证未通过',
@@ -1810,6 +2140,10 @@ def stage2_verify():
                 'wrong_steps': wrong_steps,
                 'feedback_details': wrong_step_explanations,
                 'feedback': feedback,
+                'current_stage': ts.current_stage,
+                'session_completed': ts.status == 'completed',
+                'session_lifecycle': session_lifecycle_payload(ts),
+                **_learning_path_payload(ts, preset),
             }
 
         if wants_sse():
@@ -1981,6 +2315,12 @@ def companion_chat():
         if not assignment or not can_access_assignment(assignment, current_user):
             return jsonify({'error': '无权访问该作业'}), 403
 
+        assignment_title = assignment.title
+        assignment_description = assignment.description or ''
+        preset_key_steps = preset.get_key_steps() if preset else []
+        stage1_description = ts.stage1_description or ''
+        session_stage = ts.current_stage or 1
+
         current_stage = max(1, min(3, _safe_int(data.get('current_stage'), ts.current_stage or 1)))
         stage2_state = data.get('stage2_state', {})
         student_state = data.get('student_state', {})
@@ -2020,12 +2360,12 @@ def companion_chat():
                     })
                     for chunk in companion_agent_chat_stream(
                         messages,
-                        assignment.title,
-                        preset.get_key_steps() if preset else [],
-                        ts.stage1_description or '',
+                        assignment_title,
+                        preset_key_steps,
+                        stage1_description,
                         current_stage=current_stage,
                         stage2_state=stage2_state,
-                        assignment_description=assignment.description or '',
+                        assignment_description=assignment_description,
                         student_state=student_state,
                     ):
                         if not chunk:
@@ -2045,9 +2385,9 @@ def companion_chat():
                     )
                     response_text = sanitize_response(response_text)[:20000]
                     if question is not None:
-                        _log_event(session_id, ts.current_stage, 'companion_chat', 'student', None,
+                        _log_event(session_id, session_stage, 'companion_chat', 'student', None,
                                    metadata={'chat_turn_id': turn_id})
-                    _log_event(session_id, ts.current_stage, 'companion_chat', 'companion_agent', None,
+                    _log_event(session_id, session_stage, 'companion_chat', 'companion_agent', None,
                                metadata={'chat_turn_id': turn_id})
                     _complete_guided_turn(turn_id, response_text)
                     yield sse_event({
@@ -2074,12 +2414,12 @@ def companion_chat():
 
         response_text = companion_agent_chat(
             messages,
-            assignment.title,
-            preset.get_key_steps() if preset else [],
-            ts.stage1_description or '',
+            assignment_title,
+            preset_key_steps,
+            stage1_description,
             current_stage=current_stage,
             stage2_state=stage2_state,
-            assignment_description=assignment.description or "",
+            assignment_description=assignment_description,
             student_state=student_state
         )
 
@@ -2116,6 +2456,9 @@ def stt_optimize():
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict):
             return jsonify({'error': '请求数据格式不正确'}), 400
+        _, voice_error = _voice_input_guard(data.get('session_id'))
+        if voice_error:
+            return voice_error
         text = data.get('text', '')
         if not isinstance(text, str):
             return jsonify({'error': '语音文本格式不正确'}), 400
@@ -2225,6 +2568,9 @@ def stt_transcribe():
     """接收上传的录音文件，调用大模型（Whisper 或 GLM-ASR-2512）识别为文本并自动润色纠错"""
     temp_path = None
     try:
+        _, voice_error = _voice_input_guard(request.form.get('session_id'))
+        if voice_error:
+            return voice_error
         if 'file' not in request.files:
             return jsonify({'error': '未包含音频文件'}), 400
             
@@ -2412,6 +2758,11 @@ def stage3_write_code():
         ts, runtime, error_code = _stage3_runtime(data)
         if error_code:
             return _stage3_validation_response(_stage3_runtime_error_response(error_code), start_message)
+        if _uses_adaptive_32_path(ts):
+            return jsonify({
+                'error': '当前路线先验证思路，验证通过后将在阶段二完成程序构建',
+                'error_code': 'IDEA_VALIDATION_ONLY',
+            }), 409
         request_id = _request_id(data)
         turn, created = _start_guided_turn(
             ts, request_id, channel='feynman_example', question=None, stage=3,
@@ -2463,6 +2814,11 @@ def stage3_fix_code():
         ts, runtime, error_code = _stage3_runtime(data)
         if error_code:
             return _stage3_validation_response(_stage3_runtime_error_response(error_code), start_message)
+        if _uses_adaptive_32_path(ts):
+            return jsonify({
+                'error': '当前路线不在阶段三提交代码，请先完成思路问答',
+                'error_code': 'IDEA_VALIDATION_ONLY',
+            }), 409
         request_id = _request_id(data)
         turn, created = _start_guided_turn(
             ts, request_id, channel='feynman_fix', question=None, stage=3, code=fixed_code,
@@ -3083,23 +3439,26 @@ def _lazy_backfill_summary(preset: AssignmentThinkingPreset):
 
 
 @thinking.route('/api/debug/jump_stage', methods=['POST'])
+@login_required
+@student_required
 def debug_jump_stage():
-    """开发者调试模式及公开演示体验的阶段快捷入口。"""
+    """Local development-only stage shortcut."""
     try:
-        if not current_user.is_authenticated:
-            return jsonify({'error': '请先登录'}), 403
+        if not (
+            (current_app.debug or current_app.testing)
+            and _request_is_local()
+        ):
+            return jsonify({'error': '非本机调试环境，拒绝访问该接口'}), 403
 
         data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({'error': '请求数据格式不正确'}), 400
         session_id = data.get('session_id')
         target_stage = data.get('stage')
 
         ts = ThinkingSession.query.get(session_id)
         if not ts or ts.student_id != current_user.student_id:
             return jsonify({'error': '会话不存在'}), 403
-
-        demo_allowed = is_demo_guided_session(ts)
-        if not (current_app.debug or demo_allowed):
-            return jsonify({'error': '非开发环境，拒绝访问该调试接口'}), 403
 
         if target_stage == 1:
             ts.current_stage = 1
@@ -3147,3 +3506,85 @@ def debug_jump_stage():
         db.session.rollback()
         current_app.logger.exception('调试阶段跳转失败')
         return jsonify({'error': '调试操作失败，请稍后重试'}), 500
+
+
+@thinking.route('/api/demo/jump-stage', methods=['POST'])
+@login_required
+@student_required
+def demo_jump_stage():
+    """Let an isolated public-demo student preview stages 1–3."""
+    try:
+        run_id = current_demo_run_id()
+        if (
+            not run_id
+            or not getattr(current_user, 'is_demo', False)
+            or getattr(current_user, 'run_id', None) != run_id
+            or current_user.student_id != DEMO_STUDENT_ID
+            or not is_active_demo_run(run_id)
+        ):
+            return jsonify({'error': '仅临时学生体验账号可使用阶段预览'}), 403
+
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({'error': '请求数据格式不正确'}), 400
+        session_id = _safe_int(data.get('session_id'))
+        target_stage = _safe_int(data.get('stage'))
+        if not session_id or target_stage not in {1, 2, 3}:
+            return jsonify({'error': '体验端只允许预览阶段一、二或三'}), 400
+
+        thinking_session = ThinkingSession.query.filter_by(
+            id=session_id,
+            student_id=current_user.student_id,
+        ).with_for_update().first()
+        if not thinking_session:
+            return jsonify({'error': '体验会话不存在'}), 403
+
+        assignment = Assignment.query.get(thinking_session.assignment_id)
+        if not is_demo_guided_assignment(assignment):
+            return jsonify({'error': '该作业不支持体验阶段预览'}), 403
+
+        thinking_session.completed_at = None
+        thinking_session.status = 'in_progress'
+        thinking_session.stage3_progress_high_water = 0
+        thinking_session.proposed_approach = None
+
+        if target_stage == 1:
+            thinking_session.current_stage = 1
+            thinking_session.learning_path = LEARNING_PATH_UNDECIDED
+            thinking_session.stage1_score = None
+            thinking_session.stage1_description = None
+            thinking_session.stage2_block_order = None
+            thinking_session.stage2_completed = False
+            thinking_session.stage3_completed = False
+        elif target_stage == 2:
+            thinking_session.current_stage = 2
+            thinking_session.learning_path = LEARNING_PATH_GUIDED
+            thinking_session.stage1_score = 100
+            thinking_session.stage1_description = '【体验快捷跳转：已完成阶段一】'
+            thinking_session.stage2_block_order = None
+            thinking_session.stage2_completed = False
+            thinking_session.stage3_completed = False
+        else:
+            thinking_session.current_stage = 3
+            thinking_session.learning_path = LEARNING_PATH_GUIDED
+            thinking_session.stage1_score = 100
+            thinking_session.stage1_description = '【体验快捷跳转：已完成阶段一】'
+            thinking_session.stage2_completed = True
+            thinking_session.stage3_completed = False
+            preset = AssignmentThinkingPreset.query.filter_by(
+                assignment_id=thinking_session.assignment_id,
+            ).first()
+            _ensure_stage3_initial_prompts(thinking_session, assignment, preset)
+
+        db.session.commit()
+        return jsonify({
+            'success': True,
+            'current_stage': thinking_session.current_stage,
+            'status': thinking_session.status,
+            'session_lifecycle': session_lifecycle_payload(thinking_session),
+            **_learning_path_payload(thinking_session),
+        })
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('体验阶段预览失败')
+        return jsonify({'error': '体验阶段预览失败，请稍后重试'}), 500

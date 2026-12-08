@@ -670,7 +670,7 @@ class SharedLLMClient:
 
     def _init_zhipu_client(self):
         try:
-            from zhipuai import ZhipuAI
+            from openai import OpenAI
 
             if not api_keys.zhipu_key:
                 return
@@ -678,17 +678,19 @@ class SharedLLMClient:
                 "api_key": api_keys.zhipu_key,
                 **_sdk_client_options(LLMProvider.ZHIPU),
             }
-            if os.environ.get("ZHIPU_BASE_URL"):
-                kwargs["base_url"] = os.environ["ZHIPU_BASE_URL"]
+            kwargs["base_url"] = os.environ.get(
+                "ZHIPU_BASE_URL",
+                "https://open.bigmodel.cn/api/paas/v4/",
+            )
             kwargs["timeout"] = self._provider_timeout
             kwargs["max_retries"] = 0
             self._register_provider(
                 LLMProvider.ZHIPU,
-                ZhipuAI(**kwargs),
+                OpenAI(**kwargs),
                 os.environ.get("ZHIPU_MODEL", "glm-4.5-flash"),
             )
         except ImportError:
-            print("[WARN] 未安装 zhipuai 库")
+            print("[WARN] 未安装 openai 库，无法使用智谱兼容接口")
         except Exception as exc:
             print(f"[WARN] 智谱 AI 客户端初始化失败: {type(exc).__name__}")
             logger.warning("Zhipu client initialization failed", exc_info=True)
@@ -1461,19 +1463,16 @@ class SharedLLMClient:
             if not acquired:
                 continue
             try:
-                if state.provider is LLMProvider.ZHIPU:
-                    response = state.client.images.generations(
-                        model=os.environ.get("ZHIPU_IMAGE_MODEL", "cogview-4"),
-                        prompt=prompt,
-                        size="1024x1024",
-                    )
-                else:
-                    response = state.client.images.generate(
-                        model=os.environ.get("OPENAI_IMAGE_MODEL", "dall-e-3"),
-                        prompt=prompt,
-                        size="1024x1024",
-                        n=1,
-                    )
+                response = state.client.images.generate(
+                    model=(
+                        os.environ.get("ZHIPU_IMAGE_MODEL", "cogview-4")
+                        if state.provider is LLMProvider.ZHIPU
+                        else os.environ.get("OPENAI_IMAGE_MODEL", "dall-e-3")
+                    ),
+                    prompt=prompt,
+                    size="1024x1024",
+                    n=1,
+                )
                 if response and getattr(response, "data", None):
                     self._record_success(state)
                     return response.data[0].url

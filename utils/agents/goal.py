@@ -67,6 +67,9 @@ def build_stage3_user_goal(
     session_status_text = str(session_status or "in_progress").strip()
     code_status_text = str(code_review_status or "pending").strip()
     engagement = engagement_summary if isinstance(engagement_summary, Mapping) else {}
+    effective_message_count = _safe_non_negative_int(
+        engagement.get("effective_message_count")
+    )
     effective_question_count = _safe_non_negative_int(
         engagement.get("effective_question_count")
     )
@@ -94,11 +97,16 @@ def build_stage3_user_goal(
         active_message_count >= 3
         and active_seconds >= active_target_seconds
     )
-    engagement_progress = max(
+    threshold_progress = max(
         round(min(1.0, effective_question_count / effective_question_target) * 100),
         round(min(1.0, active_seconds / active_target_seconds) * 100),
         round(min(1.0, covered_concepts / 3) * 100),
     )
+    # A server-validated learner message is useful learning evidence even when
+    # the same agent answers several turns in a row.  Add a small, monotonic
+    # visible increment for every valid message; the server-owned completion
+    # gates below remain unchanged and are still the only way to reach 100%.
+    engagement_progress = min(99, threshold_progress + effective_message_count)
     completed = (
         session_status_text == "completed"
         or state_status_text == "complete"

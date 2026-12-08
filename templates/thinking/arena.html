@@ -20,7 +20,7 @@
 {% endblock %}
 
 {% block content %}
-<div class="arena-container" id="arena-container" data-assignment-id="{{ assignment.id }}" data-preset-status="{{ preset_status }}" data-demo-experience="{{ '1' if is_demo_experience else '0' }}">
+<div class="arena-container" id="arena-container" data-assignment-id="{{ assignment.id }}" data-preset-status="{{ preset_status }}" data-demo-experience="{{ '1' if is_demo_experience else '0' }}" data-debug-tools-enabled="{{ '1' if debug_tools_enabled else '0' }}">
 
     <!-- ========== Header: Progress + Timer ========== -->
     <div class="arena-header">
@@ -29,18 +29,18 @@
             <span>引导式学习</span>
         </div>
 
-        <div class="progress-steps">
-            <div class="progress-step">
+        <div class="progress-steps" id="learning-route-progress" data-route="1-2-3">
+            <div class="progress-step" data-route-stage="1">
                 <div class="step-circle active" id="step-circle-1">1</div>
                 <div class="step-label active" id="step-label-1">思路描述</div>
             </div>
-            <div class="step-line" id="step-line-1"></div>
-            <div class="progress-step">
+            <div class="step-line" id="step-line-1" data-route-line="1"></div>
+            <div class="progress-step" data-route-stage="2">
                 <div class="step-circle" id="step-circle-2">2</div>
                 <div class="step-label" id="step-label-2">积木编程</div>
             </div>
-            <div class="step-line" id="step-line-2"></div>
-            <div class="progress-step">
+            <div class="step-line" id="step-line-2" data-route-line="2"></div>
+            <div class="progress-step" data-route-stage="3">
                 <div class="step-circle" id="step-circle-3">3</div>
                 <div class="step-label" id="step-label-3">费曼教学</div>
             </div>
@@ -132,6 +132,43 @@
                     <span style="font-size: 12px; color: var(--arena-text-dim);">针对引导问题描述你的解题思路</span>
                 </div>
                 <div class="panel-body">
+                    <section class="learning-path-selector" id="learning-path-selector" aria-labelledby="learning-path-title">
+                        <div class="learning-path-heading">
+                            <span class="learning-path-kicker">先选择适合你的学习方式</span>
+                            <h4 id="learning-path-title">你现在对这道题有思路吗？</h4>
+                            <p>系统会按你的实际情况安排路线。路线选定后会保存；需要更换时请重新开始本次学习。</p>
+                        </div>
+                        <div class="learning-path-options">
+                            <article class="learning-path-card">
+                                <span class="learning-path-badge">路线 1→2→3</span>
+                                <h5>我现在还没有思路</h5>
+                                <p>从思路梳理开始，再完成程序构建，最后通过费曼问答巩固理解。</p>
+                                <button type="button" class="arena-btn arena-btn-primary" id="learning-path-guided">
+                                    从第一阶段开始
+                                </button>
+                            </article>
+                            <article class="learning-path-card learning-path-card-featured">
+                                <span class="learning-path-badge">路线 3→2</span>
+                                <h5>采用系统推荐思路</h5>
+                                <div class="learning-path-reference" id="learning-path-reference">正在读取本题推荐思路…</div>
+                                <button type="button" class="arena-btn arena-btn-success" id="learning-path-reference-button">
+                                    用这条思路先去问答验证
+                                </button>
+                            </article>
+                            <article class="learning-path-card">
+                                <span class="learning-path-badge">路线：直接编程</span>
+                                <h5>我有另一种思路</h5>
+                                <p>写下你的方法后直接进入代码编辑器；提交代码评分达到 60 分即可过关。</p>
+                                <textarea id="learning-path-custom-input" class="learning-path-custom-input"
+                                          maxlength="10000" placeholder="请说明你的核心做法（至少5个字）"></textarea>
+                                <button type="button" class="arena-btn arena-btn-outline" id="learning-path-custom-button">
+                                    进入代码编辑器
+                                </button>
+                            </article>
+                        </div>
+                    </section>
+
+                    <div id="stage1-guided-content" hidden>
                     <!-- 算法思路参考面板 -->
                     <div class="algorithm-summary-panel no-select" id="algo-summary-wrapper" style="display: none;" oncopy="return false;" oncut="return false;" oncontextmenu="return false;">
                         <div class="algorithm-summary-header" id="algo-summary-header" role="button" tabindex="0" aria-expanded="false" aria-controls="algo-summary-content">
@@ -187,19 +224,30 @@
                             <i class="bi bi-send"></i> 提交思路
                         </button>
                     </div>
+                    </div>
                 </div>
             </div>
 
             <!-- ===== STAGE 2: Step-by-Step Quiz ===== -->
             <div class="stage-section" id="stage-2">
                 <div class="panel-header">
-                    <h3><i class="bi bi-puzzle"></i> 阶段二：程序构建</h3>
+                    <h3 id="stage2-panel-title"><i class="bi bi-puzzle"></i> 阶段二：程序构建</h3>
                     <div class="stage2-header-meta">
                         <span>逐步回答问题，构建完整程序</span>
                         <span class="stage2-answer-progress" id="stage2-answer-progress">0/0 已回答</span>
                     </div>
                 </div>
                 <div class="panel-body">
+                    <section class="adaptive-flow-card adaptive-stage2-card" id="adaptive-stage2-card" hidden
+                             aria-labelledby="adaptive-stage2-title">
+                        <div class="adaptive-flow-kicker">路线 3→2 · 第二步</div>
+                        <h4 id="adaptive-stage2-title">思路已通过问答验证，现在把它落实成程序</h4>
+                        <p>下面的每一步都应与刚才验证过的思路一致。全部通过后，进入代码编辑器完成交卷。</p>
+                        <div class="adaptive-flow-approach">
+                            <span>已验证思路</span>
+                            <strong id="adaptive-stage2-approach"></strong>
+                        </div>
+                    </section>
                     <div id="stage2-quiz-container" class="quiz-steps-panel">
                         <!-- JS 动态填充选择/填空题步骤 -->
                     </div>
@@ -222,31 +270,46 @@
             <!-- ===== STAGE 3: Feynman Teaching (Teacher Panel) ===== -->
             <div class="stage-section" id="stage-3">
                 <div class="panel-header">
-                    <h3><i class="bi bi-mortarboard"></i> 老师辅导</h3>
-                    <span style="font-size: 12px; color: var(--arena-text-dim);">遇到难题时主动向老师提问</span>
+                    <h3 id="stage3-panel-title"><i class="bi bi-mortarboard"></i> 老师辅导</h3>
+                    <span id="stage3-panel-subtitle" style="font-size: 12px; color: var(--arena-text-dim);">遇到难题时主动向老师提问</span>
                 </div>
                 <div class="panel-body stage3-agent-panel-body">
+                    <section class="adaptive-flow-card adaptive-validation-card" id="adaptive-validation-card" hidden
+                             aria-labelledby="adaptive-validation-title">
+                        <div class="adaptive-flow-kicker">路线 3→2 · 第一步</div>
+                        <h4 id="adaptive-validation-title">先验证这条思路能不能真正编程实现</h4>
+                        <div class="adaptive-flow-approach">
+                            <span id="adaptive-approach-source">待验证思路</span>
+                            <strong id="adaptive-validation-approach"></strong>
+                        </div>
+                        <ol class="adaptive-validation-checks">
+                            <li>讲清楚核心步骤</li>
+                            <li>说明为什么正确</li>
+                            <li>检查输入边界</li>
+                            <li>确认可以落成程序</li>
+                        </ol>
+                        <p class="adaptive-flow-next">先回答右侧“小明”的追问；不确定时再向老师求助。验证通过后系统会直接进入阶段二。</p>
+                    </section>
                     <div class="stage3-agent-chat" data-agent-role="teacher_agent">
                         <div class="forum-reply-context" id="forum-reply-context-teacher" hidden aria-live="polite">
                             <span class="forum-reply-context-label">未选择回复对象</span>
                             <button type="button" class="forum-reply-clear" data-clear-forum-reply>取消回复</button>
                         </div>
-                        <div class="forum-feed stage3-agent-feed" id="forum-feed-teacher" role="log"
+                        <div class="forum-feed stage3-agent-feed no-select" id="forum-feed-teacher" role="log"
                              aria-label="老师辅导对话" aria-live="polite" aria-relevant="additions text">
                             <!-- Teacher conversation -->
                         </div>
                         <div class="chat-input-area forum-input-area">
-                            <input class="chat-input" id="forum-input-teacher" type="text"
+                            <input class="chat-input" id="forum-input-teacher" type="text" maxlength="4000"
+                                   data-hand-typed="true" autocomplete="off" autocapitalize="off" spellcheck="false"
                                    placeholder="向老师提问..."
                                    onkeydown="if(event.key==='Enter'){ThinkingArena.sendForumMessage({targetRole:'teacher_agent'})}">
-                            <button class="arena-btn-voice" onclick="ThinkingArena.startVoiceInput('forum-input-teacher', this)" title="语音输入" style="margin-right: 6px;">
-                                <i class="bi bi-mic"></i>
-                            </button>
                             <button class="arena-btn-send" id="forum-send-teacher" aria-label="发送给老师"
                                     onclick="ThinkingArena.sendForumMessage({targetRole:'teacher_agent'})">
                                 <i class="bi bi-send-fill"></i>
                             </button>
                         </div>
+                        <p class="hand-typed-notice"><i class="bi bi-keyboard"></i> 仅支持键盘手打；复制、粘贴、拖入和语音输入已禁用。</p>
                     </div>
                 </div>
             </div>
@@ -256,7 +319,7 @@
                 </div>
                 <div class="panel-body">
                     <a class="arena-btn arena-btn-primary" href="{{ url_for('assignments.submit_code', assignment_id=assignment.id) }}">
-                        继续编写代码
+                        进入代码编辑器并交卷
                     </a>
                 </div>
             </div>
@@ -297,16 +360,18 @@
                         </div>
                     </div>
                     <div class="chat-input-area">
-                        <input class="chat-input" id="companion-chat-input" type="text"
+                        <input class="chat-input" id="companion-chat-input" type="text" maxlength="4000"
+                               data-hand-typed-stages="2" autocomplete="off" autocapitalize="off" spellcheck="false"
                                placeholder="向伴学助手提问..."
                                onkeydown="if(event.key==='Enter'){ThinkingArena.sendCompanionChat()}">
-                        <button class="arena-btn-voice" onclick="ThinkingArena.startVoiceInput('companion-chat-input', this)" title="语音输入" style="margin-right: 6px;">
+                        <button class="arena-btn-voice" id="companion-voice-input" onclick="ThinkingArena.startVoiceInput('companion-chat-input', this)" title="语音输入" style="margin-right: 6px;">
                             <i class="bi bi-mic"></i>
                         </button>
                         <button class="arena-btn-send" onclick="ThinkingArena.sendCompanionChat()">
                             <i class="bi bi-send-fill"></i>
                         </button>
                     </div>
+                    <p class="hand-typed-notice" id="stage2-hand-typed-notice" hidden><i class="bi bi-keyboard"></i> 阶段二交流仅支持键盘手打；复制、粘贴、拖入和语音输入已禁用。</p>
                 </div>
             </div>
 
@@ -322,22 +387,21 @@
                             <span class="forum-reply-context-label">未选择回复对象</span>
                             <button type="button" class="forum-reply-clear" data-clear-forum-reply>取消回复</button>
                         </div>
-                        <div class="forum-feed stage3-agent-feed" id="forum-feed-student" role="log"
+                        <div class="forum-feed stage3-agent-feed no-select" id="forum-feed-student" role="log"
                              aria-label="教小明对话" aria-live="polite" aria-relevant="additions text">
                             <!-- Student-agent conversation -->
                         </div>
                         <div class="chat-input-area forum-input-area">
-                            <input class="chat-input" id="forum-input-student" type="text"
+                            <input class="chat-input" id="forum-input-student" type="text" maxlength="4000"
+                                   data-hand-typed="true" autocomplete="off" autocapitalize="off" spellcheck="false"
                                    placeholder="教小明解题..."
                                    onkeydown="if(event.key==='Enter'){ThinkingArena.sendForumMessage({targetRole:'student_agent'})}">
-                            <button class="arena-btn-voice" onclick="ThinkingArena.startVoiceInput('forum-input-student', this)" title="语音输入" style="margin-right: 6px;">
-                                <i class="bi bi-mic"></i>
-                            </button>
                             <button class="arena-btn-send" id="forum-send-student" aria-label="发送给小明"
                                     onclick="ThinkingArena.sendForumMessage({targetRole:'student_agent'})">
                                 <i class="bi bi-send-fill"></i>
                             </button>
                         </div>
+                        <p class="hand-typed-notice"><i class="bi bi-keyboard"></i> 仅支持键盘手打；复制、粘贴、拖入和语音输入已禁用。</p>
                     </div>
                     <details class="forum-goal-card stage3-progress-drawer" id="forum-goal-card" aria-labelledby="forum-goal-title">
                         <summary class="forum-goal-summary">

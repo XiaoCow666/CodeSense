@@ -57,6 +57,7 @@ from services.notifications import (
 )
 from services.submission_reviews import count_open_reviews
 from services.session_lifecycle import latest_session_activity, session_lifecycle_payload
+from services.security_rate_limit import consume_security_limit
 from services.action_center import build_action_center
 from services.profile import get_profile_settings, PROFILE_VISIBILITY_PUBLIC
 from services.student_vector_store import (
@@ -77,6 +78,23 @@ from utils.timezone import format_display_datetime
 from utils.scoring import normalize_submission_score, normalized_submission_score_sql
 
 main = Blueprint('main', __name__)
+
+
+def _public_form_rate_limit(scope):
+    allowed, retry_after = consume_security_limit(
+        scope,
+        request.remote_addr or 'unknown',
+        limit=current_app.config['PUBLIC_FEEDBACK_LIMIT'],
+        window_seconds=current_app.config['PUBLIC_FEEDBACK_WINDOW_SECONDS'],
+    )
+    if allowed:
+        return None
+    response = current_app.make_response((render_template(
+        '429.html',
+        retry_after=max(1, int(retry_after or 1)),
+    ), 429))
+    response.headers['Retry-After'] = str(max(1, int(retry_after or 1)))
+    return response
 
 
 def _write_export_row(writer, values):
@@ -1269,6 +1287,9 @@ def feedback():
     """Feedback intake with an opaque receipt and initial status."""
 
     if request.method == 'POST':
+        limited = _public_form_rate_limit('public-feedback')
+        if limited is not None:
+            return limited
         try:
             record = _save_feedback(request.form)
         except FeedbackValidationError as exc:
@@ -1470,6 +1491,9 @@ def notifications_read_all():
 def contact():
     """联系我们页面"""
     if request.method == 'POST':
+        limited = _public_form_rate_limit('public-feedback')
+        if limited is not None:
+            return limited
         try:
             # 保留旧 POST 合约，将历史表单转入新的反馈记录格式。
             legacy_data = {

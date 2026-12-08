@@ -1,6 +1,8 @@
 import os
 import secrets
 
+from utils.public_url import normalize_public_base_url
+
 
 def _env_bool(name, default=False):
     """Read a boolean environment variable without raising on bad input."""
@@ -144,6 +146,30 @@ class Config(object):
     PASSWORD_RESET_REQUEST_INTERVAL_SECONDS = _env_int(
         'PASSWORD_RESET_REQUEST_INTERVAL_SECONDS', 60, minimum=0, maximum=86400
     )
+    AUTH_LOGIN_FAILURE_LIMIT = _env_int(
+        'AUTH_LOGIN_FAILURE_LIMIT', 10, minimum=1, maximum=1000
+    )
+    AUTH_LOGIN_FAILURE_WINDOW_SECONDS = _env_int(
+        'AUTH_LOGIN_FAILURE_WINDOW_SECONDS', 300, minimum=10, maximum=86400
+    )
+    AUTH_SELF_SERVICE_LIMIT = _env_int(
+        'AUTH_SELF_SERVICE_LIMIT', 10, minimum=1, maximum=1000
+    )
+    AUTH_SELF_SERVICE_WINDOW_SECONDS = _env_int(
+        'AUTH_SELF_SERVICE_WINDOW_SECONDS', 3600, minimum=10, maximum=86400
+    )
+    DEMO_LOGIN_LIMIT = _env_int(
+        'DEMO_LOGIN_LIMIT', 20, minimum=1, maximum=1000
+    )
+    DEMO_LOGIN_WINDOW_SECONDS = _env_int(
+        'DEMO_LOGIN_WINDOW_SECONDS', 600, minimum=10, maximum=86400
+    )
+    PUBLIC_FEEDBACK_LIMIT = _env_int(
+        'PUBLIC_FEEDBACK_LIMIT', 5, minimum=1, maximum=1000
+    )
+    PUBLIC_FEEDBACK_WINDOW_SECONDS = _env_int(
+        'PUBLIC_FEEDBACK_WINDOW_SECONDS', 3600, minimum=10, maximum=86400
+    )
     
     # 上传文件配置
     UPLOAD_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'uploads')
@@ -187,6 +213,7 @@ class DevelopmentConfig(Config):
     STATIC_CACHE_SECONDS = _env_int('STATIC_CACHE_SECONDS', 0, minimum=0, maximum=31536000)
     DB_AUTO_INIT = _env_bool('AUTO_INIT_DB', True)
     DB_ENSURE_INDEXES = _env_bool('DB_ENSURE_INDEXES', True)
+    LOCAL_CODE_EXECUTION_ENABLED = _env_bool('LOCAL_CODE_EXECUTION_ENABLED', True)
     
     # 开发环境数据库配置
     # 从环境变量读取，如果没有则使用本地开发默认值
@@ -214,6 +241,7 @@ class TestingConfig(Config):
     # 需要验证 worker 的测试应显式覆盖这些开关，并使用隔离的队列/数据库。
     ASYNC_TASKS_ENABLED = False
     PRESET_SCAN_ENABLED = False
+    LOCAL_CODE_EXECUTION_ENABLED = True
     
     # 测试环境使用独立的SQLite数据库
     SQLALCHEMY_DATABASE_URI = os.environ.get('TEST_DATABASE_URL') or \
@@ -237,6 +265,10 @@ class ProductionConfig(Config):
     ACCESS_LOG_ENABLED = _env_bool('ACCESS_LOG_ENABLED', False)
     PRESET_SCAN_ENABLED = _env_bool('PRESET_SCAN_ENABLED', False)
     ENABLE_RESPONSE_COMPRESSION = _env_bool('ENABLE_RESPONSE_COMPRESSION', True)
+    # Host subprocess execution is not a security sandbox. Production must
+    # opt in only when the whole process already runs inside an independently
+    # reviewed container/VM boundary dedicated to untrusted code.
+    LOCAL_CODE_EXECUTION_ENABLED = _env_bool('LOCAL_CODE_EXECUTION_ENABLED', False)
     
     # 生产环境必须从环境变量获取数据库配置
     SQLALCHEMY_DATABASE_URI = os.environ.get('DATABASE_URL')
@@ -252,7 +284,7 @@ class ProductionConfig(Config):
         Config.init_app(app)
         
         # 生产环境必须设置的配置项检查
-        required_vars = ['DATABASE_URL', 'SECRET_KEY']
+        required_vars = ['DATABASE_URL', 'SECRET_KEY', 'APP_BASE_URL']
         missing_vars = [var for var in required_vars if not os.environ.get(var)]
         
         if missing_vars:
@@ -267,6 +299,14 @@ class ProductionConfig(Config):
                 "❌ SECRET_KEY 长度不足，生产环境至少需要32个字符\n"
                 "   建议使用: python -c 'import secrets; print(secrets.token_hex(32))'"
             )
+
+        try:
+            app.config['APP_BASE_URL'] = normalize_public_base_url(
+                os.environ.get('APP_BASE_URL'),
+                require_https=True,
+            )
+        except ValueError as exc:
+            raise RuntimeError(f'❌ 生产环境 APP_BASE_URL 配置无效: {exc}') from exc
         
         # 检查是否配置了AI API密钥
         if not os.environ.get('ZHIPU_API_KEY') and not os.environ.get('OPENAI_API_KEY'):

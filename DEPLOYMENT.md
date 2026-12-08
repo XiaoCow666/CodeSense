@@ -14,12 +14,12 @@
 
 ## 1. 上线前的硬性要求
 
-- Python 3.8+、g++ 和可写的应用目录；
+- 仍受 Python 官方安全维护的 Python 3.11+、g++ 和可写的应用目录；
 - 生产环境必须设置 DATABASE_URL 和长度至少 32 个字符的随机 SECRET_KEY；
 - AI 功能至少配置 ZHIPU_API_KEY 或 OPENAI_API_KEY；不配置时基础页面仍可启动，但 AI 功能不可用；
 - 密码找回邮件需要配置 MAIL_SERVER、MAIL_PORT、MAIL_USERNAME、MAIL_PASSWORD 和 MAIL_DEFAULT_SENDER；未配置邮件时，管理员仍可生成一次性重置链接；
 - 生产 HTTPS 必须使用 SECURE_COOKIES=true；Nginx → Gunicorn 拓扑使用 TRUST_PROXY_HEADERS=true 和 PROXY_FIX_HOPS=1；
-- 学生提交的 C++ 代码只经过应用层限制，当前实现不是完整的 OS 级恶意代码隔离。公网部署必须补充容器/虚拟机、低权限账户、网络限制和资源配额。
+- 学生提交的 C++ 代码只经过应用层限制，当前实现不是完整的 OS 级恶意代码隔离。生产配置默认 `LOCAL_CODE_EXECUTION_ENABLED=false`，公网部署必须先补充独立容器/虚拟机、低权限账户、网络限制和资源配额，再在该隔离评测进程中显式开启；不要在 Web 或普通 worker 主机上开启。
 
 ## 2. 首次部署
 

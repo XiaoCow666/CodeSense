@@ -9,6 +9,7 @@ from flask import current_app, url_for
 
 from models import EmailVerificationToken, User, db
 from services.password_reset import SMTPMailer
+from utils.public_url import normalize_public_base_url
 
 
 def _token_digest(raw_token):
@@ -149,7 +150,10 @@ def consume_email_verification_token(raw_token):
 def build_email_verification_url(raw_token):
     """生成使用配置域名的绝对邮箱验证链接。"""
     path = url_for('auth.verify_email', token=raw_token)
-    base_url = (current_app.config.get('APP_BASE_URL') or '').strip().rstrip('/')
+    base_url = normalize_public_base_url(
+        current_app.config.get('APP_BASE_URL'),
+        require_https=current_app.config.get('CODESENSE_CONFIG_NAME') == 'production',
+    )
     if base_url:
         return f'{base_url}{path}'
     return url_for('auth.verify_email', token=raw_token, _external=True)

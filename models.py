@@ -1053,6 +1053,13 @@ def init_db(app):
                     'ALTER TABLE thinking_sessions ADD COLUMN '
                     'stage3_progress_high_water INTEGER NOT NULL DEFAULT 0'
                 ),
+                'learning_path': (
+                    'ALTER TABLE thinking_sessions ADD COLUMN '
+                    "learning_path VARCHAR(24) NOT NULL DEFAULT 'undecided'"
+                ),
+                'proposed_approach': (
+                    'ALTER TABLE thinking_sessions ADD COLUMN proposed_approach TEXT NULL'
+                ),
             },
         }
         try:
@@ -1765,6 +1772,10 @@ class ThinkingSession(db.Model):
         'learning_attempts.id', name='fk_thinking_sessions_attempt', ondelete='SET NULL',
     ))
     current_stage = db.Column(db.Integer, default=1)  # 当前阶段 1/2/3
+    # 学习路径：undecided / guided_123 / reference_32 / custom_32。
+    # reference_32 先验证推荐思路再编程；custom_32 直接提交自选思路代码。
+    learning_path = db.Column(db.String(24), nullable=False, default='undecided')
+    proposed_approach = db.Column(db.Text, nullable=True)
     # 阶段1数据
     stage1_description = db.Column(db.Text, nullable=True)  # 学生的自然语言描述
     stage1_score = db.Column(db.Float, nullable=True)  # 思路匹配度 (0-100)
@@ -1797,6 +1808,7 @@ class ThinkingSession(db.Model):
             'student_id': self.student_id,
             'assignment_id': self.assignment_id,
             'current_stage': self.current_stage,
+            'learning_path': self.learning_path,
             'stage1_score': self.stage1_score,
             'stage2_completed': self.stage2_completed,
             'stage3_completed': self.stage3_completed,

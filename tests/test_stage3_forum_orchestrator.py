@@ -539,6 +539,45 @@ def test_incomplete_student_answer_is_handed_to_teacher_without_repeating_studen
     assert not any(item["source_role"] == "student_agent" for item in current_events)
 
 
+def test_explicit_xiaoming_message_is_never_answered_by_teacher():
+    runtime, _, _ = make_runtime(
+        decisions=[AgentDecision(message="我没有听懂，你能换一种方式说明吗？")],
+    )
+    runtime.memory.append_event(
+        runtime.session.id,
+        "state_snapshot",
+        "student_agent",
+        metadata={"state": {
+            "pending_probe": {
+                "concept": "循环边界",
+                "dimension": "core",
+                "question": "请解释循环边界。",
+            }
+        }},
+    )
+    orchestrator = Stage3Orchestrator(runtime)
+    # Force the condition that previously rerouted unclear learner text to
+    # Teacher; an explicit Xiaoming target must still keep Xiaoming speaking.
+    orchestrator._student_answer_needs_teacher = lambda message: True
+
+    result = orchestrator.handle_user_message(
+        "我还没说明白。",
+        target_role=AgentRole.STUDENT_AGENT,
+        request_id="explicit-xiaoming-1",
+    )
+
+    assert result.primary.success is True
+    assert result.primary.agent is AgentRole.STUDENT_AGENT
+    assert result.routing is not None
+    assert result.routing.selected_role is AgentRole.STUDENT_AGENT
+    assert result.routing.selection_source == "explicit"
+    current_events = [
+        item for item in runtime.memory.forum_events(runtime.session.id)
+        if item["request_id"] == "explicit-xiaoming-1"
+    ]
+    assert [item["source_role"] for item in current_events] == ["user", "student_agent"]
+
+
 def test_legacy_student_probe_history_also_hands_incomplete_answer_to_teacher():
     runtime, model, _ = make_runtime(
         decisions=[AgentDecision(message="先补充这里的关键知识，再继续。")],

@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from models import Assignment, Submission, SystemLog, TestCase as TC, User, db
 from services.demo_database import activate_demo_run, is_active_demo_run
+from services.direct_code_path import complete_direct_code_session_for_submission
 from services.learning_capture import (
     claim_submission_evaluation,
     fail_unstarted_submission_evaluation,
@@ -407,6 +408,7 @@ def evaluate_submission_async(
                 # 3. 提交和统计信息均从完整历史重新计算，避免累加种子
                 # 数据时出现重复统计或 100 分制残留。
                 submission.status = "evaluated"
+                complete_direct_code_session_for_submission(submission)
                 _refresh_assignment_stats(assignment)
                 _refresh_user_stats(student_id)
                 db.session.commit()

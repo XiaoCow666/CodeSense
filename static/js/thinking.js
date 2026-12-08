@@ -20,6 +20,10 @@
         currentStage: 1,
         lifecycle: null,
         preset: null,
+        learningPath: 'undecided',
+        proposedApproach: '',
+        referenceApproach: '',
+        stageOrder: [1, 2, 3],
         // Timer
         startTime: null,
         timerInterval: null,
@@ -63,6 +67,7 @@
     };
     let lifecycleSyncPromise = null;
     let lifecycleBindingsReady = false;
+    let handTypedNoticeAt = 0;
 
     function formatLifecycleDuration(seconds) {
         const total = Math.max(0, Number.parseInt(seconds, 10) || 0);
@@ -74,6 +79,12 @@
     function applySessionLifecycle(lifecycle) {
         if (!lifecycle || typeof lifecycle !== 'object') return;
         state.lifecycle = lifecycle;
+        if (typeof lifecycle.learning_path === 'string') {
+            state.learningPath = lifecycle.learning_path;
+        }
+        if (Array.isArray(lifecycle.stage_order)) {
+            state.stageOrder = lifecycle.stage_order.slice();
+        }
 
         const status = String(lifecycle.status || 'unknown');
         const container = document.getElementById('arena-container');
@@ -98,6 +109,8 @@
             progressEl.setAttribute('aria-valuenow', String(percent));
         }
         if (feedbackEl) feedbackEl.textContent = '状态已同步';
+        renderLearningRoute();
+        updateProgressUI(state.currentStage);
     }
 
     function refreshSessionLifecycle(options = {}) {
@@ -164,7 +177,9 @@
 
         startTimer();
         startSession();
-        
+
+        // Public demo accounts can preview stages without exposing dev-only tools.
+        initDemoShortcutConsole();
         // Initialize Developer Debug Panel (localhost/127.0.0.1 only)
         initDevDebugConsole();
         initCompanionCollapse();
@@ -212,7 +227,24 @@
                 const restart = document.getElementById('restart-learning-attempt');
                 if (restart && data.attempt_id) restart.disabled = false;
                 state.preset = data.preset;
+                state.learningPath = data.learning_path || 'undecided';
+                state.proposedApproach = data.proposed_approach || '';
+                state.referenceApproach = data.reference_approach
+                    || (data.preset && data.preset.algorithm_summary)
+                    || '';
+                state.stageOrder = Array.isArray(data.stage_order) ? data.stage_order.slice() : [1, 2, 3];
                 applySessionLifecycle(data.session_lifecycle);
+
+                if (
+                    state.learningPath === 'custom_32'
+                    && state.currentStage === 2
+                    && (!data.session_lifecycle || data.session_lifecycle.status !== 'completed')
+                ) {
+                    window.location.replace(
+                        data.redirect_url || `/submit/${encodeURIComponent(state.assignmentId)}`
+                    );
+                    return;
+                }
 
                 if (data.resumed) {
                     showNotification('已恢复上次的学习进度', 'info');
@@ -264,6 +296,7 @@
     function initStage(stage) {
         learningCapture?.setStage(captureStages[stage] || null);
         state.currentStage = stage;
+        renderLearningRoute();
         updateProgressUI(stage);
 
         document.querySelectorAll('.stage-section').forEach(s => s.classList.remove('active'));
@@ -317,30 +350,55 @@
             }
         }
 
-        if (stage === 1) initStage1();
+        if (stage === 1) initStage1Entry();
         else if (stage === 2) initStage2();
         else if (stage === 3) initStage3();
+        updateHandTypedInputPolicy();
     }
 
     function updateProgressUI(currentStage) {
+        const lifecycleStages = Array.isArray(state.lifecycle && state.lifecycle.stages)
+            ? state.lifecycle.stages
+            : [];
         for (let i = 1; i <= 3; i++) {
             const circle = document.getElementById(`step-circle-${i}`);
             const label = document.getElementById(`step-label-${i}`);
             const line = document.getElementById(`step-line-${i}`);
+            const lifecycleStage = lifecycleStages.find(item => Number(item.stage) === i);
+            const status = lifecycleStage && lifecycleStage.status;
 
             if (circle) {
                 circle.classList.remove('active', 'completed');
-                if (i < currentStage) circle.classList.add('completed');
-                else if (i === currentStage) circle.classList.add('active');
+                if (status === 'completed') circle.classList.add('completed');
+                else if (status === 'current' || (!status && i === currentStage)) circle.classList.add('active');
+                else if (!status && i < currentStage) circle.classList.add('completed');
             }
             if (label) {
                 label.classList.remove('active', 'completed');
-                if (i < currentStage) label.classList.add('completed');
-                else if (i === currentStage) label.classList.add('active');
+                if (status === 'completed') label.classList.add('completed');
+                else if (status === 'current' || (!status && i === currentStage)) label.classList.add('active');
+                else if (!status && i < currentStage) label.classList.add('completed');
             }
             if (line) {
                 line.classList.remove('completed');
-                if (i < currentStage) line.classList.add('completed');
+                if (lifecycleStages.length) {
+                    const before = lifecycleStages.filter(item => Number(item.stage) <= i);
+                    if (before.length && before.every(item => item.status === 'completed')) {
+                        line.classList.add('completed');
+                    }
+                } else if (i < currentStage) {
+                    line.classList.add('completed');
+                }
+            }
+        }
+        if (isAdaptiveLearningPath()) {
+            const stage3 = lifecycleStages.find(item => Number(item.stage) === 3);
+            const line = document.getElementById('step-line-2');
+            if (line) {
+                line.classList.toggle(
+                    'completed',
+                    (stage3 && stage3.status === 'completed') || Number(currentStage) === 2
+                );
             }
         }
     }
@@ -393,6 +451,221 @@
         const answers = state.quizAnswers || {};
         const answered = steps.filter(step => String(answers[step.step_id] || '').trim()).length;
         progress.textContent = `${answered}/${steps.length} 已回答`;
+    }
+
+    function isAdaptiveLearningPath() {
+        return state.learningPath === 'reference_32' || state.learningPath === 'custom_32';
+    }
+
+    function isDirectCodeLearningPath() {
+        return state.learningPath === 'custom_32';
+    }
+
+    function selectedApproachText() {
+        return String(
+            state.proposedApproach
+            || state.referenceApproach
+            || '先明确输入输出，再拆分核心步骤，并检查边界情况。'
+        ).trim();
+    }
+
+    function renderLearningRoute() {
+        const adaptive = isAdaptiveLearningPath();
+        const directCode = isDirectCodeLearningPath();
+        const validatesIdea = state.learningPath === 'reference_32';
+        const progress = document.getElementById('learning-route-progress');
+        if (progress) progress.dataset.route = directCode ? '2' : validatesIdea ? '3-2' : '1-2-3';
+
+        const stage2Label = document.getElementById('step-label-2');
+        const stage3Label = document.getElementById('step-label-3');
+        if (stage2Label) stage2Label.textContent = adaptive ? '程序构建与交卷' : '积木编程';
+        if (stage3Label) stage3Label.textContent = adaptive ? '思路可行性验证' : '费曼教学';
+
+        const validationCard = document.getElementById('adaptive-validation-card');
+        const stage2Card = document.getElementById('adaptive-stage2-card');
+        if (validationCard) validationCard.hidden = !validatesIdea;
+        if (stage2Card) stage2Card.hidden = !adaptive;
+
+        const approach = selectedApproachText();
+        const validationApproach = document.getElementById('adaptive-validation-approach');
+        const stage2Approach = document.getElementById('adaptive-stage2-approach');
+        if (validationApproach) validationApproach.textContent = approach;
+        if (stage2Approach) stage2Approach.textContent = approach;
+        const source = document.getElementById('adaptive-approach-source');
+        if (source) {
+            source.textContent = state.learningPath === 'custom_32' ? '你的新思路' : '系统推荐思路';
+        }
+
+        const stage2Title = document.getElementById('stage2-panel-title');
+        const stage3Title = document.getElementById('stage3-panel-title');
+        const stage3Subtitle = document.getElementById('stage3-panel-subtitle');
+        if (stage2Title) {
+            stage2Title.innerHTML = adaptive
+                ? '<i class="bi bi-puzzle"></i> 阶段二：程序构建与交卷'
+                : '<i class="bi bi-puzzle"></i> 阶段二：程序构建';
+        }
+        if (stage3Title) {
+            stage3Title.innerHTML = adaptive
+                ? '<i class="bi bi-patch-check"></i> 阶段三：思路可行性验证'
+                : '<i class="bi bi-mortarboard"></i> 老师辅导';
+        }
+        if (stage3Subtitle) {
+            stage3Subtitle.textContent = adaptive
+                ? '围绕核心步骤、正确性、边界和可实现性完成问答'
+                : '遇到难题时主动向老师提问';
+        }
+    }
+
+    function manualInputPolicyApplies(input) {
+        if (!input) return false;
+        if (input.dataset.handTyped === 'true') return true;
+        const stages = String(input.dataset.handTypedStages || '')
+            .split(',')
+            .map(value => Number.parseInt(value, 10));
+        return stages.includes(Number(state.currentStage));
+    }
+
+    function announceHandTypedOnly() {
+        const now = Date.now();
+        if (now - handTypedNoticeAt < 1200) return;
+        handTypedNoticeAt = now;
+        showNotification('本阶段只接受键盘手打，已禁用复制、粘贴、拖入和语音输入', 'warning');
+    }
+
+    function blockClipboardInput(event) {
+        if (!manualInputPolicyApplies(event.currentTarget)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        announceHandTypedOnly();
+    }
+
+    function bindHandTypedInput(input) {
+        if (!input || input.dataset.handTypedBound === '1') return;
+        input.dataset.handTypedBound = '1';
+        ['copy', 'cut', 'paste', 'drop', 'dragover', 'contextmenu'].forEach(type => {
+            input.addEventListener(type, blockClipboardInput);
+        });
+        input.addEventListener('beforeinput', event => {
+            if (!manualInputPolicyApplies(input)) return;
+            const blockedTypes = new Set([
+                'insertFromPaste', 'insertFromPasteAsQuotation', 'insertFromDrop', 'insertFromYank'
+            ]);
+            if (blockedTypes.has(event.inputType)) blockClipboardInput(event);
+        });
+        input.addEventListener('keydown', event => {
+            if (!manualInputPolicyApplies(input)) return;
+            const key = String(event.key || '').toLowerCase();
+            if (((event.ctrlKey || event.metaKey) && ['c', 'x', 'v'].includes(key))
+                    || (event.shiftKey && key === 'insert')) {
+                blockClipboardInput(event);
+            }
+        });
+    }
+
+    function updateHandTypedInputPolicy() {
+        document.querySelectorAll('[data-hand-typed], [data-hand-typed-stages]').forEach(input => {
+            bindHandTypedInput(input);
+            const active = manualInputPolicyApplies(input);
+            input.classList.toggle('is-hand-typed-only', active);
+            input.setAttribute('aria-description', active
+                ? '仅支持键盘手打，禁止复制、粘贴、拖入和语音输入'
+                : '');
+        });
+        document.querySelectorAll('#stage-3 .forum-feed').forEach(feed => {
+            if (feed.dataset.clipboardBlocked === '1') return;
+            feed.dataset.clipboardBlocked = '1';
+            ['copy', 'cut', 'contextmenu'].forEach(type => {
+                feed.addEventListener(type, event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    announceHandTypedOnly();
+                });
+            });
+        });
+        const stage2Only = Number(state.currentStage) === 2;
+        const voiceButton = document.getElementById('companion-voice-input');
+        const notice = document.getElementById('stage2-hand-typed-notice');
+        if (voiceButton) voiceButton.hidden = stage2Only;
+        if (notice) notice.hidden = !stage2Only;
+    }
+
+    function initStage1Entry() {
+        const selector = document.getElementById('learning-path-selector');
+        const guidedContent = document.getElementById('stage1-guided-content');
+        const reference = document.getElementById('learning-path-reference');
+        if (reference) {
+            reference.textContent = state.referenceApproach
+                || '先明确输入和输出，再拆分核心处理步骤，最后检查边界情况和结果输出。';
+        }
+
+        const undecided = !state.learningPath || state.learningPath === 'undecided';
+        if (selector) selector.hidden = !undecided;
+        if (guidedContent) guidedContent.hidden = undecided;
+
+        const guidedButton = document.getElementById('learning-path-guided');
+        const referenceButton = document.getElementById('learning-path-reference-button');
+        const customButton = document.getElementById('learning-path-custom-button');
+        if (guidedButton) guidedButton.onclick = () => chooseLearningPath('guided_123');
+        if (referenceButton) referenceButton.onclick = () => chooseLearningPath('reference_32');
+        if (customButton) {
+            customButton.onclick = () => {
+                const input = document.getElementById('learning-path-custom-input');
+                chooseLearningPath('custom_32', input ? input.value : '');
+            };
+        }
+
+        if (!undecided) initStage1();
+    }
+
+    function chooseLearningPath(learningPath, proposedApproach = '') {
+        if (!state.sessionId) {
+            showNotification('学习会话尚未初始化，请稍后再试', 'warning');
+            return;
+        }
+        const cleanedApproach = String(proposedApproach || '').trim();
+        if (learningPath === 'custom_32' && cleanedApproach.length < 5) {
+            showNotification('请至少用5个字说明你的思路', 'warning');
+            return;
+        }
+
+        setLoading(true);
+        fetchJSON('/thinking/api/learning-path', {
+            method: 'POST',
+            body: JSON.stringify({
+                session_id: state.sessionId,
+                learning_path: learningPath,
+                proposed_approach: cleanedApproach,
+            }),
+        }).then(data => {
+            state.learningPath = data.learning_path || learningPath;
+            state.proposedApproach = data.proposed_approach || cleanedApproach;
+            state.referenceApproach = data.reference_approach || state.referenceApproach;
+            state.stageOrder = Array.isArray(data.stage_order) ? data.stage_order.slice() : state.stageOrder;
+            state.currentStage = Number(data.current_stage) || state.currentStage;
+            applySessionLifecycle(data.session_lifecycle);
+
+            if (state.learningPath === 'guided_123') {
+                showNotification('已选择完整三阶段学习路线：1→2→3', 'success');
+                initStage1Entry();
+                return;
+            }
+            if (state.learningPath === 'custom_32') {
+                showNotification('已保存你的思路，正在进入代码编辑器；评分达到 60 分即可过关', 'success');
+                window.location.assign(
+                    data.redirect_url || `/submit/${encodeURIComponent(state.assignmentId)}`
+                );
+                return;
+            }
+            state.forumHistory = sanitizePublicForumHistory(data.forum_history || [], { persisted: true });
+            applyRestoredForumState(data.forum_state || null, data.user_goal || null);
+            state.isResumed = false;
+            showNotification('已进入路线 3→2：先验证思路，再完成程序构建与交卷', 'success');
+            initStage(3);
+            document.getElementById('adaptive-validation-card')?.scrollIntoView({
+                behavior: 'smooth', block: 'start'
+            });
+        }).catch(error => showError(error.message))
+          .finally(() => setLoading(false));
     }
 
     function initStage1() {
@@ -791,6 +1064,8 @@
     // Stage 2: Step-by-Step Quiz (Choice / Fill-in-the-Blank)
     // ============================================================
     function initStage2() {
+        const stepLabel = document.getElementById('step-label-2');
+        if (stepLabel) stepLabel.textContent = isAdaptiveLearningPath() ? '编程交卷' : '积木编程';
         if (!state.preset) {
             showError('\u9884\u8bbe\u6570\u636e\u672a\u52a0\u8f7d');
             return;
@@ -810,7 +1085,9 @@
                 });
             }
         } else {
-            const greeting = '\u592a\u68d2\u4e86\uff01\u7b2c\u4e00\u9636\u6bb5\u7684\u601d\u8def\u63cf\u8ff0\u987a\u5229\u901a\u5173\uff01\ud83c\udf89\n\n\u63a5\u4e0b\u6765\u662f\u7b2c\u4e8c\u9636\u6bb5\uff1a**\u7a0b\u5e8f\u6784\u5efa**\u3002\u6211\u4eec\u9700\u8981\u901a\u8fc7\u9010\u6b65\u56de\u7b54\u95ee\u9898\u6765\u642d\u5efa\u5b8c\u6574\u7684\u7a0b\u5e8f\u4ee3\u7801\uff1a\n1\ufe0f\u20e3 **\u9605\u8bfb\u9898\u76ee**\uff1a\u6bcf\u9053\u9898\u5bf9\u5e94\u7a0b\u5e8f\u4e2d\u7684\u4e00\u6761\u5173\u952e\u8bed\u53e5\u3002\n2\ufe0f\u20e3 **\u9009\u62e9\u6216\u586b\u7a7a**\uff1a\u9009\u62e9\u9898\u9700\u8981\u4ece\u9009\u9879\u4e2d\u9009\u51fa\u6b63\u786e\u4ee3\u7801\uff0c\u586b\u7a7a\u9898\u9700\u8981\u4f60\u624b\u52a8\u8f93\u5165\u4ee3\u7801\u7247\u6bb5\u3002\n3\ufe0f\u20e3 **\u5b9e\u65f6\u9884\u89c8**\uff1a\u53f3\u4fa7\u4f1a\u5b9e\u65f6\u663e\u793a\u4f60\u6784\u5efa\u51fa\u7684\u5b8c\u6574\u4ee3\u7801\u3002\n4\ufe0f\u20e3 **\u6ce8\u610f\u9677\u9631**\uff1a\u9009\u62e9\u9898\u4e2d\u6709\u4e9b\u9009\u9879\u5305\u542b\u5fae\u5c0f\u7684\u903b\u8f91\u9519\u8bef\uff0c\u8981\u4ed4\u7ec6\u8fa8\u522b\uff01\n\n\u9047\u5230\u56f0\u96be\u968f\u65f6\u53ef\u4ee5\u70b9\u51fb\u3010\u8bf7\u6c42\u63d0\u793a\u3011\u6216\u5728\u4e0b\u65b9\u95ee\u6211\uff01';
+            const greeting = isAdaptiveLearningPath()
+                ? `你的思路已经通过可行性问答。现在进入路线 3→2 的第二步：**程序构建与交卷**。\n\n请按刚才验证的思路逐步完成程序结构；交流内容只能键盘手打，复制、粘贴、拖入和语音输入均已禁用。全部步骤验证通过后，可进入代码编辑器完成交卷。`
+                : '\u592a\u68d2\u4e86\uff01\u7b2c\u4e00\u9636\u6bb5\u7684\u601d\u8def\u63cf\u8ff0\u987a\u5229\u901a\u5173\uff01\ud83c\udf89\n\n\u63a5\u4e0b\u6765\u662f\u7b2c\u4e8c\u9636\u6bb5\uff1a**\u7a0b\u5e8f\u6784\u5efa**\u3002\u6211\u4eec\u9700\u8981\u901a\u8fc7\u9010\u6b65\u56de\u7b54\u95ee\u9898\u6765\u642d\u5efa\u5b8c\u6574\u7684\u7a0b\u5e8f\u4ee3\u7801\uff1a\n1\ufe0f\u20e3 **\u9605\u8bfb\u9898\u76ee**\uff1a\u6bcf\u9053\u9898\u5bf9\u5e94\u7a0b\u5e8f\u4e2d\u7684\u4e00\u6761\u5173\u952e\u8bed\u53e5\u3002\n2\ufe0f\u20e3 **\u9009\u62e9\u6216\u586b\u7a7a**\uff1a\u9009\u62e9\u9898\u9700\u8981\u4ece\u9009\u9879\u4e2d\u9009\u51fa\u6b63\u786e\u4ee3\u7801\uff0c\u586b\u7a7a\u9898\u9700\u8981\u4f60\u624b\u52a8\u8f93\u5165\u4ee3\u7801\u7247\u6bb5\u3002\n3\ufe0f\u20e3 **\u5b9e\u65f6\u9884\u89c8**\uff1a\u53f3\u4fa7\u4f1a\u5b9e\u65f6\u663e\u793a\u4f60\u6784\u5efa\u51fa\u7684\u5b8c\u6574\u4ee3\u7801\u3002\n4\ufe0f\u20e3 **\u6ce8\u610f\u9677\u9631**\uff1a\u9009\u62e9\u9898\u4e2d\u6709\u4e9b\u9009\u9879\u5305\u542b\u5fae\u5c0f\u7684\u903b\u8f91\u9519\u8bef\uff0c\u8981\u4ed4\u7ec6\u8fa8\u522b\uff01\n\n\u9047\u5230\u56f0\u96be\u968f\u65f6\u53ef\u4ee5\u70b9\u51fb\u3010\u8bf7\u6c42\u63d0\u793a\u3011\u6216\u5728\u4e0b\u65b9\u95ee\u6211\uff01';
             appendCompanionMessage(greeting, 'ai');
         }
 
@@ -1044,8 +1321,15 @@
 
                 if (data.passed) {
                     showNotification('\ud83c\udf89 \u606d\u559c\uff01\u6240\u6709\u7b54\u6848\u6b63\u786e\uff0c\u4ee3\u7801\u6784\u5efa\u6210\u529f\uff01', 'success');
+                    applySessionLifecycle(data.session_lifecycle);
+                    state.currentStage = Number(data.current_stage) || state.currentStage;
+                    if (data.session_completed) {
+                        appendCompanionMessage('太棒了！你的思路已经通过问答验证，程序构建也已完成，本次学习任务结束。', 'ai');
+                        state.currentStage = 4;
+                        setTimeout(() => initStage(4), 700);
+                        return;
+                    }
                     appendCompanionMessage('\u592a\u68d2\u4e86\uff01\u4f60\u7684\u6240\u6709\u7b54\u6848\u90fd\u5b8c\u5168\u6b63\u786e\uff01\u7a0b\u5e8f\u5df2\u7ecf\u6210\u529f\u6784\u5efa\uff01\ud83d\udc4d\n\n\u73b0\u5728\u7cfb\u7edf\u4f1a\u4e3a\u4f60\u4fdd\u5b58\u8fdb\u5ea6\u5e76\u8fdb\u5165\u4e0b\u4e00\u9636\u6bb5\u3002', 'ai');
-                    state.currentStage = 3;
                     setTimeout(() => {
                         location.reload();
                     }, 2000);
@@ -1323,19 +1607,25 @@
     function initStage3() {
         state.feynmanPhase = 'chat';
         state.pendingForumRequestId = null;
+        const stepLabel = document.getElementById('step-label-3');
+        const codeReviewSection = document.getElementById('code-review-section');
+        if (stepLabel) stepLabel.textContent = isAdaptiveLearningPath() ? '思路问答' : '费曼教学';
+        if (codeReviewSection && isAdaptiveLearningPath()) codeReviewSection.style.display = 'none';
         bindForumControls();
         renderForumUserGoal();
         renderForumFeed();
         restoreForumReplyContext();
         updateForumTargetControls();
         updateForumComposerState();
+        updateHandTypedInputPolicy();
 
         // 恢复代码修复面板
-        if (state.isResumed && state.buggyCodeInfo) {
+        if (!isAdaptiveLearningPath() && state.isResumed && state.buggyCodeInfo) {
             state.feynmanPhase = 'code_review';
             state.buggyCode = state.buggyCodeInfo.buggy_code;
             showCodeReviewPanel(state.buggyCodeInfo.buggy_code);
         } else if (
+            !isAdaptiveLearningPath() &&
             state.isResumed &&
             state.forumUserGoal &&
             state.forumUserGoal.status === 'ready_for_code'
@@ -1492,7 +1782,8 @@
                     修改小明的错误代码并提交
                 </div>
                 <div class="code-review-body">
-                    <textarea class="code-fix-input" id="code-fix-input"
+                    <textarea class="code-fix-input" id="code-fix-input" maxlength="12000"
+                              data-hand-typed="true" autocomplete="off" autocapitalize="off" spellcheck="false"
                               style="font-family: var(--arena-mono); font-size: 13px;"
                               placeholder="你可以修改代码，或者用文字描述哪里有问题、应该怎么改..."></textarea>
                     <div style="margin-top: 12px; display: flex; gap: 10px;">
@@ -1509,6 +1800,8 @@
         const fixInput = document.getElementById('code-fix-input');
         if (fixInput) {
             fixInput.value = buggyCode;
+            bindHandTypedInput(fixInput);
+            fixInput.classList.add('is-hand-typed-only');
             
             // Auto-adjust height to display the code completely without vertical scrollbar
             const adjustHeight = () => {
@@ -1928,12 +2221,29 @@
     }
 
     function handleForumCompletion(payload) {
+        if (payload && typeof payload.learning_path === 'string') {
+            state.learningPath = payload.learning_path;
+        }
         const completed = Boolean(
             payload
             && payload.user_goal
             && payload.user_goal.status === 'complete'
         );
         if (!completed) return false;
+
+        if (isAdaptiveLearningPath()) {
+            applySessionLifecycle(payload.session_lifecycle);
+            state.currentStage = 2;
+            state.feynmanPhase = 'completed';
+            showNotification('思路验证通过，接下来进入阶段二编程交卷', 'success');
+            setTimeout(() => {
+                initStage(2);
+                document.getElementById('adaptive-stage2-card')?.scrollIntoView({
+                    behavior: 'smooth', block: 'start'
+                });
+            }, 700);
+            return true;
+        }
 
         const alreadyCompleted = state.feynmanPhase === 'completed';
         state.feynmanPhase = 'completed';
@@ -1946,6 +2256,7 @@
 
     function handleForumAdvancement(payload) {
         if (!payload) return;
+        if (isAdaptiveLearningPath()) return;
         const goalReadyForCode = Boolean(
             payload.user_goal &&
             typeof payload.user_goal === 'object' &&
@@ -2643,18 +2954,72 @@
     }
 
     // ============================================================
+    // Public Demo Stage Preview (isolated temporary demo account only)
+    // ============================================================
+    function initDemoShortcutConsole() {
+        const container = document.getElementById('arena-container');
+        const isDemoExperience = container && container.dataset.demoExperience === '1';
+        if (!isDemoExperience || document.getElementById('demo-stage-shortcuts')) return;
+
+        const panel = document.createElement('div');
+        panel.id = 'demo-stage-shortcuts';
+        panel.className = 'dev-debug-panel';
+        panel.innerHTML = `
+            <button type="button" class="dev-debug-toggle" aria-expanded="false"
+                    aria-controls="demo-stage-shortcuts-content" aria-label="展开体验进度快捷入口">
+                <span class="dev-debug-title">
+                    <i class="bi bi-fast-forward-circle" aria-hidden="true"></i>
+                    <span>体验进度快捷入口</span>
+                </span>
+                <span class="dev-debug-chevron" aria-hidden="true">⌄</span>
+            </button>
+            <div id="demo-stage-shortcuts-content" class="dev-debug-content" hidden>
+                <div class="dev-debug-description">仅用于浏览临时演示流程，不影响正式学生学习记录。</div>
+                <div class="dev-debug-btn-group" style="margin-bottom: 0;">
+                    <button type="button" class="dev-debug-btn" data-demo-stage="1">查看阶段一</button>
+                    <button type="button" class="dev-debug-btn" data-demo-stage="2">查看阶段二</button>
+                    <button type="button" class="dev-debug-btn dev-debug-btn-primary" data-demo-stage="3">查看阶段三</button>
+                </div>
+            </div>
+        `;
+
+        const toggle = panel.querySelector('.dev-debug-toggle');
+        const content = panel.querySelector('.dev-debug-content');
+        const setCollapsed = (collapsed) => {
+            panel.classList.toggle('is-collapsed', collapsed);
+            toggle.setAttribute('aria-expanded', String(!collapsed));
+            toggle.setAttribute('aria-label', collapsed ? '展开体验进度快捷入口' : '收起体验进度快捷入口');
+            content.hidden = collapsed;
+        };
+        setCollapsed(true);
+        toggle.addEventListener('click', () => {
+            setCollapsed(!panel.classList.contains('is-collapsed'));
+        });
+        toggle.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape') {
+                setCollapsed(true);
+                toggle.focus();
+            }
+        });
+        panel.querySelectorAll('[data-demo-stage]').forEach(button => {
+            button.addEventListener('click', () => {
+                demoJumpStage(Number(button.dataset.demoStage));
+            });
+        });
+        document.body.appendChild(panel);
+    }
+
+    // ============================================================
     // Developer Debug Mode (localhost / 127.0.0.1 only)
     // ============================================================
     function initDevDebugConsole() {
-        const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
         const container = document.getElementById('arena-container');
-        const isDemo = container && container.dataset.demoExperience === '1';
-        if (!isLocal && !isDemo) return;
+        const debugToolsEnabled = container && container.dataset.debugToolsEnabled === '1';
+        const isDemoExperience = container && container.dataset.demoExperience === '1';
+        if (!debugToolsEnabled || isDemoExperience) return;
 
-        const panelTitle = isDemo ? '体验进度快捷入口' : '开发者调试面板 (Dev Only)';
-        const panelDescription = isDemo
-            ? '按需查看三个学习阶段的页面效果，完成体验后可重新回到任意阶段。'
-            : '快速进行阶段流转及自动化测试';
+        const panelTitle = '开发者调试面板 (Dev Only)';
+        const panelDescription = '仅限本机调试环境，用于阶段流转及自动化测试。';
 
         const panel = document.createElement('div');
         panel.className = 'dev-debug-panel';
@@ -2690,10 +3055,6 @@
                 </section>
             </div>
         `;
-
-        if (isDemo) {
-            panel.querySelectorAll('.dev-debug-auto').forEach(button => button.remove());
-        }
 
         const toggle = panel.querySelector('.dev-debug-toggle');
         const content = panel.querySelector('.dev-debug-content');
@@ -2869,19 +3230,39 @@
         }).then(data => {
             if (data.success) {
                 showNotification(`已切换到阶段 ${stage === 4 ? '已完成' : stage}`, 'success');
-                const arena = document.getElementById('arena-container');
-                const isDemo = arena && arena.dataset.demoExperience === '1';
-                if (stage === 4 && isDemo) {
-                    state.currentStage = 3;
-                    showCelebration();
-                } else {
-                    setTimeout(() => location.reload(), 1000);
-                }
+                setTimeout(() => location.reload(), 1000);
             } else {
                 showNotification(data.error || '跳转失败', 'warning');
             }
         }).catch(err => showNotification('网络错误: ' + err.message, 'danger'))
           .finally(() => setLoading(false));
+    }
+
+    function demoJumpStage(stage) {
+        if (!state.sessionId) {
+            showNotification('体验会话正在初始化，请稍后再试', 'warning');
+            return;
+        }
+        if (![1, 2, 3].includes(stage)) {
+            showNotification('体验端只能查看阶段一、二或三', 'warning');
+            return;
+        }
+        setLoading(true);
+        fetchJSON('/thinking/api/demo/jump-stage', {
+            method: 'POST',
+            body: JSON.stringify({
+                session_id: state.sessionId,
+                stage: stage
+            })
+        }).then(data => {
+            if (!data.success) {
+                throw new Error(data.error || '跳转失败');
+            }
+            showNotification(`正在打开阶段${stage}`, 'success');
+            setTimeout(() => location.reload(), 300);
+        }).catch(error => {
+            showNotification(error.message || '体验阶段跳转失败', 'danger');
+        }).finally(() => setLoading(false));
     }
 
     function debugAutoS1() {
@@ -3166,6 +3547,10 @@
     }
 
     function startVoiceInput(targetId, btnEl) {
+        if (Number(state.currentStage) >= 2) {
+            announceHandTypedOnly();
+            return;
+        }
         // 每次登录后首次点击 → 弹出麦克风测试
         if (!sessionStorage.getItem('mic_tested')) {
             showMicTestModal(targetId, btnEl);
@@ -3353,6 +3738,7 @@
                     const audioBlob = new Blob(currentChunks, { type: 'audio/webm' });
                     const formData = new FormData();
                     formData.append('file', audioBlob, 'voice.webm');
+                    formData.append('session_id', String(state.sessionId || ''));
 
                     if (micIcon) {
                         micIcon.className = 'bi bi-arrow-repeat rotating-icon';
@@ -3419,7 +3805,10 @@
 
                     fetchAIStream('/thinking/api/stt/optimize', {
                         method: 'POST',
-                        body: JSON.stringify({ text: spokenText })
+                        body: JSON.stringify({
+                            session_id: state.sessionId,
+                            text: spokenText
+                        })
                     }).then(data => {
                         const optimizedText = data.optimized_text || data.content || '';
                         if (data.success !== false && optimizedText) {
@@ -3460,6 +3849,7 @@
         sendStudentChat,
         submitCodeFix,
         startVoiceInput,
+        demoJumpStage,
         // Debug API
         debugJumpStage,
         debugAutoS1,

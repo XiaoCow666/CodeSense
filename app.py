@@ -30,6 +30,33 @@ except ImportError:
     HAS_FLASK_SESSION = False
 from dotenv import load_dotenv
 
+
+DEFAULT_CONTENT_SECURITY_POLICY = '; '.join((
+    "default-src 'self'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'self'",
+    "object-src 'none'",
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob: https:",
+    "font-src 'self' data:",
+    "connect-src 'self'",
+    "media-src 'self' blob:",
+    "worker-src 'self' blob:",
+))
+
+DEFAULT_PERMISSIONS_POLICY = ', '.join((
+    'accelerometer=()',
+    'camera=()',
+    'geolocation=()',
+    'gyroscope=()',
+    'magnetometer=()',
+    'microphone=(self)',
+    'payment=()',
+    'usb=()',
+))
+
 # Windows MIME associations can label JavaScript as text/plain, which nosniff blocks.
 mimetypes.add_type('text/javascript', '.js')
 
@@ -356,9 +383,32 @@ def setup_logging(app):
         response.headers.setdefault('X-Content-Type-Options', 'nosniff')
         response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
         response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
-        # HSTS must never be emitted by local/test instances: browsers cache it
-        # for the host and can then make an HTTP development server unreachable.
-        if not app.config.get('DEBUG') and not app.config.get('TESTING'):
+        response.headers.setdefault('X-Permitted-Cross-Domain-Policies', 'none')
+        response.headers.setdefault(
+            'Content-Security-Policy',
+            app.config.get('CONTENT_SECURITY_POLICY', DEFAULT_CONTENT_SECURITY_POLICY),
+        )
+        response.headers.setdefault(
+            'Permissions-Policy',
+            app.config.get('PERMISSIONS_POLICY', DEFAULT_PERMISSIONS_POLICY),
+        )
+
+        # Dynamic pages may contain account, assignment, grading, or CSRF data.
+        # Do not let shared/browser caches retain them. SSE owns its stricter
+        # no-transform policy and static assets keep their configured cache age.
+        is_event_stream = response.mimetype == 'text/event-stream'
+        if not is_static and not is_event_stream:
+            response.headers.setdefault('Cache-Control', 'private, no-store, max-age=0')
+            response.headers.setdefault('Pragma', 'no-cache')
+            response.headers.setdefault('Expires', '0')
+
+        # HSTS is only valid after the production request is known to be HTTPS.
+        # Emitting it on a local HTTP host can make the development site appear
+        # unreachable until the browser's cached HSTS state is cleared.
+        if (
+            app.config.get('CODESENSE_CONFIG_NAME') == 'production'
+            and request.is_secure
+        ):
             response.headers.setdefault(
                 'Strict-Transport-Security',
                 'max-age=31536000; includeSubDomains',
@@ -388,6 +438,7 @@ def create_app(config_name='default'):
     
     # 从配置对象中加载配置
     app.config.from_object(config[config_name])
+    app.config['CODESENSE_CONFIG_NAME'] = config_name
 
     # FLASK_DEBUG 只影响 app.run 时还不够；日志级别、模板缓存和
     # 调试中间件都应使用同一份明确配置。

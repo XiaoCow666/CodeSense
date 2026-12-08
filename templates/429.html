@@ -1,0 +1,16 @@
+{% extends "layout.html" %}
+
+{% block title %}请求过于频繁 - CodeSense 酷森思{% endblock %}
+
+{% block content %}
+<section class="state-page" aria-labelledby="rate-limit-heading">
+    <div class="state-page-code" aria-hidden="true">429</div>
+    <p class="state-page-eyebrow">CodeSense 安全提示</p>
+    <h1 id="rate-limit-heading">请求过于频繁</h1>
+    <p class="state-page-copy">为保护账号与服务，请在 {{ retry_after }} 秒后再试。</p>
+    <div class="state-page-actions">
+        <a class="btn btn-primary" href="{{ url_for('auth.login') }}">返回登录</a>
+        <a class="btn btn-outline-secondary" href="{{ url_for('main.help') }}">查看帮助</a>
+    </div>
+</section>
+{% endblock %}
