@@ -46,6 +46,10 @@ from utils.upload_safety import UploadValidationError, validate_upload
 from utils.agents.contracts import AgentRole, Stage3MessageKind, Stage3Target
 from utils.agents.coverage import load_coverage_config
 from utils.agents.feynman import build_feynman_runtime
+from utils.agents.dialogue_style import (
+    build_student_initial_question,
+    build_teacher_welcome,
+)
 from utils.agents.goal import build_stage3_user_goal
 from utils.agents.memory import MemoryStore, SqlAlchemyEventStore
 from utils.agents.orchestrator import Stage3Orchestrator
@@ -269,32 +273,81 @@ def _stage3_forum_history(session_id: int):
     return MemoryStore(SqlAlchemyEventStore()).forum_events(session_id)
 
 
-_STAGE3_TEACHER_WELCOME = '在教的过程中有任何问题不懂都可以问我。'
+def _stage3_dialogue_seed(thinking_session, assignment) -> str:
+    return ':'.join((
+        str(getattr(thinking_session, 'id', '') or ''),
+        str(getattr(thinking_session, 'student_id', '') or ''),
+        str(getattr(assignment, 'id', '') or ''),
+    ))
 
 
-def _stage3_initial_student_question(assignment, thinking_session=None) -> str:
-    """Let Xiaoming begin from the active learner path."""
+def _stage3_learner_name(thinking_session) -> str:
+    student_id = str(getattr(thinking_session, 'student_id', '') or '').strip()
+    user = User.query.filter_by(student_id=student_id).first() if student_id else None
+    for value in (
+        getattr(user, 'full_name', None),
+        getattr(user, 'username', None),
+        student_id,
+    ):
+        name = str(value or '').strip()
+        if name:
+            return name[:50]
+    return '同学'
+
+
+def _stage3_opening_concept(preset) -> str:
+    getter = getattr(preset, 'get_key_steps', None)
+    key_steps = getter() if callable(getter) else []
+    if isinstance(key_steps, list):
+        for item in key_steps:
+            concept = str(item or '').strip()
+            if concept:
+                return concept[:80]
+    return '题目的核心处理'
+
+
+def _stage3_opening_payload(thinking_session, assignment, preset) -> dict:
+    """Build wording only; speaking order and completion rules live elsewhere."""
     title = str(getattr(assignment, 'title', '') or '').strip() or '这道题'
-    approach = str(
-        getattr(thinking_session, 'proposed_approach', '') or ''
-    ).strip()
-    if thinking_session is not None and _uses_adaptive_32_path(thinking_session) and approach:
-        return sanitize_response(
-            f'你准备先验证《{title}》的这条思路：“{approach[:500]}”。'
-            '请先用自己的话讲清楚它的核心步骤、为什么能得到正确结果，以及你最担心的边界情况；'
-            '我会继续追问，确认这条思路是否真的能编程实现。'
-        )[:1200]
-    return sanitize_response(
-        f'我想先从理解题目开始。对于《{title}》，你能先用自己的话告诉我，'
-        '这道题要解决什么问题吗？'
-    )[:800]
+    learner_name = _stage3_learner_name(thinking_session)
+    concept = _stage3_opening_concept(preset)
+    seed = _stage3_dialogue_seed(thinking_session, assignment)
+    approach = str(getattr(thinking_session, 'proposed_approach', '') or '').strip()
+    return {
+        'teacher': sanitize_response(build_teacher_welcome(
+            learner_name=learner_name,
+            assignment_title=title,
+            concept=concept,
+            seed=seed,
+        ))[:1200],
+        'student': sanitize_response(build_student_initial_question(
+            learner_name=learner_name,
+            assignment_title=title,
+            concept=concept,
+            approach=approach,
+            validation_only=_uses_adaptive_32_path(thinking_session),
+            seed=seed,
+        ))[:1200],
+    }
+
+
+def _stage3_initial_student_question(assignment, thinking_session=None, preset=None) -> str:
+    """Let Xiaoming begin from the active learner path."""
+    if thinking_session is None:
+        return ''
+    return _stage3_opening_payload(thinking_session, assignment, preset)['student']
 
 
 def _ensure_stage3_initial_prompts(thinking_session, assignment, preset) -> bool:
     """Persist one Teacher welcome and one Xiaoming opening for a new forum."""
-    del preset  # Openings intentionally use only public assignment information.
     if not _stage3_session_is_active(thinking_session):
         return False
+
+    opening_payload = _stage3_opening_payload(thinking_session, assignment, preset)
+    expected_by_role = {
+        AgentRole.TEACHER_AGENT.value: opening_payload['teacher'],
+        AgentRole.STUDENT_AGENT.value: opening_payload['student'],
+    }
 
     existing_logs = ThinkingStageLog.query.filter_by(
         session_id=thinking_session.id,
@@ -305,13 +358,13 @@ def _ensure_stage3_initial_prompts(thinking_session, assignment, preset) -> bool
         metadata = log.get_metadata() or {}
         if (
             log.event_type == 'agent_message'
-            and log.role == AgentRole.TEACHER_AGENT.value
+            and log.role in expected_by_role
             and bool(metadata.get('initial_prompt'))
-            and log.content != _STAGE3_TEACHER_WELCOME
+            and log.content != expected_by_role[log.role]
         ):
-            # This is a system-authored greeting, not learner content. Keep
-            # restored sessions aligned with the new on-demand Teacher role.
-            log.content = _STAGE3_TEACHER_WELCOME
+            # These are system-authored openings, never learner content. Keep
+            # restored sessions aligned with the current personalized wording.
+            log.content = expected_by_role[log.role]
             added = True
     public_dialogue_logs = [
         log for log in existing_logs
@@ -331,12 +384,12 @@ def _ensure_stage3_initial_prompts(thinking_session, assignment, preset) -> bool
     openings = (
         (
             AgentRole.TEACHER_AGENT,
-            _STAGE3_TEACHER_WELCOME,
+            opening_payload['teacher'],
             Stage3MessageKind.AGENT_MESSAGE,
         ),
         (
             AgentRole.STUDENT_AGENT,
-            _stage3_initial_student_question(assignment, thinking_session),
+            opening_payload['student'],
             Stage3MessageKind.STUDENT_PROBE,
         ),
     )
@@ -1619,6 +1672,7 @@ def start_session():
                 'stage2_block_order': stage2_block_order,
                 'companion_history': companion_history,
                 'forum_history': forum_history,
+                'forum_openings': _stage3_opening_payload(existing, assignment, preset),
                 'forum_state': forum_state,
                 'user_goal': user_goal,
                 'teacher_history': teacher_history,
@@ -1641,6 +1695,7 @@ def start_session():
             'elapsed_seconds': lifecycle['elapsed_seconds'],
             'session_lifecycle': lifecycle,
             'forum_history': [],
+            'forum_openings': _stage3_opening_payload(new_session, assignment, preset),
             'forum_state': {
                 'target_role': Stage3Target.AUTO.value,
                 'reply_to_event_id': None,
@@ -1709,6 +1764,9 @@ def select_learning_path():
                 'success': True,
                 'current_stage': thinking_session.current_stage,
                 'session_lifecycle': session_lifecycle_payload(thinking_session),
+                'forum_openings': _stage3_opening_payload(
+                    thinking_session, assignment, preset
+                ),
                 **_learning_path_payload(thinking_session, preset),
             }
             if _uses_direct_code_path(thinking_session):
@@ -1778,6 +1836,9 @@ def select_learning_path():
             'forum_history': (
                 _stage3_forum_history(thinking_session.id)
                 if _uses_adaptive_32_path(thinking_session) else []
+            ),
+            'forum_openings': _stage3_opening_payload(
+                thinking_session, assignment, preset
             ),
             'forum_state': (
                 _stage3_forum_state(thinking_session.id)

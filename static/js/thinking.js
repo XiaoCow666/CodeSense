@@ -35,6 +35,7 @@
         solutionSortable: null,
         // Stage 3
         forumHistory: [],
+        forumOpenings: { teacher: '', student: '' },
         forumTargetRole: 'student_agent',
         forumReplyContext: null,
         forumReplyEventId: null,
@@ -227,6 +228,7 @@
                 const restart = document.getElementById('restart-learning-attempt');
                 if (restart && data.attempt_id) restart.disabled = false;
                 state.preset = data.preset;
+                state.forumOpenings = data.forum_openings || state.forumOpenings;
                 state.learningPath = data.learning_path || 'undecided';
                 state.proposedApproach = data.proposed_approach || '';
                 state.referenceApproach = data.reference_approach
@@ -642,6 +644,7 @@
             state.referenceApproach = data.reference_approach || state.referenceApproach;
             state.stageOrder = Array.isArray(data.stage_order) ? data.stage_order.slice() : state.stageOrder;
             state.currentStage = Number(data.current_stage) || state.currentStage;
+            state.forumOpenings = data.forum_openings || state.forumOpenings;
             applySessionLifecycle(data.session_lifecycle);
 
             if (state.learningPath === 'guided_123') {
@@ -2047,7 +2050,9 @@
             }
         });
 
-        if (counts.teacher_agent === 0) {
+        const teacherOpening = String(state.forumOpenings?.teacher || '').trim();
+        const studentOpening = String(state.forumOpenings?.student || '').trim();
+        if (counts.teacher_agent === 0 && teacherOpening) {
             appendForumEvent({
                 event_id: 'forum-welcome-teacher',
                 event_type: 'agent_message',
@@ -2056,10 +2061,10 @@
                 target_role: 'user',
                 message_kind: 'agent_message',
                 visibility: 'public',
-                content: '在教的过程中有任何问题不懂都可以问我。',
+                content: teacherOpening,
             }, { persist: false });
         }
-        if (counts.student_agent === 0) {
+        if (counts.student_agent === 0 && studentOpening) {
             appendForumEvent({
                 event_id: 'forum-welcome-student',
                 event_type: 'agent_message',
@@ -2068,7 +2073,7 @@
                 target_role: 'user',
                 message_kind: 'agent_message',
                 visibility: 'public',
-                content: '我想先从理解题目开始。你能先用自己的话告诉我，这道题要解决什么问题吗？',
+                content: studentOpening,
             }, { persist: false });
         }
         teacherContainer.scrollTop = teacherContainer.scrollHeight;

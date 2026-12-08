@@ -92,8 +92,10 @@ def test_each_stage3_composer_sends_to_its_fixed_agent_without_auto_selection():
     assert "document.querySelectorAll('.stage3-agent-chat[data-agent-role]')" in THINKING_JS
     assert "id=\"forum-target-auto\"" not in ARENA_TEMPLATE
     assert "按当前内容决定谁先回应" not in ARENA_TEMPLATE
-    assert "在教的过程中有任何问题不懂都可以问我。" in THINKING_JS
-    assert "这道题要解决什么问题吗？" in THINKING_JS
+    assert "state.forumOpenings = data.forum_openings || state.forumOpenings;" in THINKING_JS
+    assert "const teacherOpening = String(state.forumOpenings?.teacher || '').trim();" in THINKING_JS
+    assert "const studentOpening = String(state.forumOpenings?.student || '').trim();" in THINKING_JS
+    assert "在教的过程中有任何问题不懂都可以问我。" not in THINKING_JS
 
 
 def test_send_forum_message_posts_only_the_public_routing_payload():
