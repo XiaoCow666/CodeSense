@@ -27,6 +27,7 @@ from services.password_reset import (
     password_reset_ttl_minutes,
 )
 from werkzeug.utils import secure_filename
+from utils.public_url import normalize_public_base_url
 import pandas as pd
 import io
 from datetime import datetime
@@ -743,8 +744,16 @@ def invite_teacher():
     ).filter(
         InviteToken.expires_at > datetime.utcnow(),
     ).order_by(InviteToken.created_at.desc()).first()
-    invite_url = (
-        url_for('auth.register_teacher', token=active_token.token, _external=True)
-        if active_token else None
-    )
+    invite_url = None
+    if active_token:
+        invite_path = url_for('auth.register_teacher', token=active_token.token)
+        base_url = normalize_public_base_url(
+            current_app.config.get('APP_BASE_URL'),
+            require_https=current_app.config.get('CODESENSE_CONFIG_NAME') == 'production',
+        )
+        invite_url = (
+            f'{base_url}{invite_path}'
+            if base_url
+            else url_for('auth.register_teacher', token=active_token.token, _external=True)
+        )
     return render_template('invite_teacher.html', invite_url=invite_url) 

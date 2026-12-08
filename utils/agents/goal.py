@@ -67,6 +67,9 @@ def build_stage3_user_goal(
     session_status_text = str(session_status or "in_progress").strip()
     code_status_text = str(code_review_status or "pending").strip()
     engagement = engagement_summary if isinstance(engagement_summary, Mapping) else {}
+    effective_message_count = _safe_non_negative_int(
+        engagement.get("effective_message_count")
+    )
     effective_question_count = _safe_non_negative_int(
         engagement.get("effective_question_count")
     )
@@ -94,11 +97,16 @@ def build_stage3_user_goal(
         active_message_count >= 3
         and active_seconds >= active_target_seconds
     )
-    engagement_progress = max(
+    threshold_progress = max(
         round(min(1.0, effective_question_count / effective_question_target) * 100),
         round(min(1.0, active_seconds / active_target_seconds) * 100),
         round(min(1.0, covered_concepts / 3) * 100),
     )
+    # A server-validated learner message is useful learning evidence even when
+    # the same agent answers several turns in a row.  Add a small, monotonic
+    # visible increment for every valid message; the server-owned completion
+    # gates below remain unchanged and are still the only way to reach 100%.
+    engagement_progress = min(99, threshold_progress + effective_message_count)
     completed = (
         session_status_text == "completed"
         or state_status_text == "complete"
@@ -163,13 +171,13 @@ def build_stage3_user_goal(
     progress_detail = completion_detail or (
         f"关键点 {min(covered_concepts, 3)}/3 · "
         f"有效提问 {min(effective_question_count, effective_question_target)}/{effective_question_target} · "
-        f"连续活跃 {_duration_label(active_seconds)}/{_duration_label(active_target_seconds)}"
+        f"累计有效互动 {_duration_label(active_seconds)}/{_duration_label(active_target_seconds)}"
     )
 
     return {
         "id": "stage3-teach-and-repair",
         "title": "掌握关键思路并完成有效互动",
-        "description": "覆盖3个关键点、完成4次有效提问或连续活跃对话10分钟，满足任一条件即可完成本阶段。",
+        "description": "覆盖3个关键点、完成4次有效提问或累计有效互动10分钟，满足任一条件即可完成本阶段。",
         "status": goal_status,
         "progress_percent": progress_percent,
         "progress_detail": progress_detail,
@@ -182,7 +190,7 @@ def build_stage3_user_goal(
         "steps": [
             {"id": "coverage", "label": "覆盖3个关键点（任选）", "status": "done" if coverage_step_done else "active"},
             {"id": "questions", "label": "完成4次有效提问（任选）", "status": "done" if question_step_done else "active"},
-            {"id": "active_dialogue", "label": "连续活跃10分钟（任选）", "status": "done" if active_step_done else "active"},
+            {"id": "active_dialogue", "label": "累计有效互动10分钟（任选）", "status": "done" if active_step_done else "active"},
             {"id": "complete", "label": "完成阶段三学习任务", "status": "done" if completed else "todo"},
         ],
     }
@@ -208,7 +216,7 @@ def _completion_detail(reasons: set[str]) -> str:
     if "effective_questions" in reasons:
         labels.append("已完成4次有效提问")
     if "active_conversation" in reasons:
-        labels.append("连续活跃对话已满10分钟")
+        labels.append("累计有效互动已满10分钟")
     return "、".join(labels) + "，学习任务完成" if labels else ""
 
 

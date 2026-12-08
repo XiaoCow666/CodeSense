@@ -79,6 +79,35 @@ def chunk(text):
     )
 
 
+def test_zhipu_uses_openai_compatible_client(monkeypatch):
+    import openai
+
+    captured = {}
+    fake_sdk_client = object()
+
+    def fake_openai(**kwargs):
+        captured.update(kwargs)
+        return fake_sdk_client
+
+    client = object.__new__(SharedLLMClient)
+    client._provider_timeout = 17.0
+    client._provider_states = {}
+    client._provider_order = []
+    client._state_lock = llm_module.threading.RLock()
+
+    monkeypatch.setattr(openai, "OpenAI", fake_openai)
+    monkeypatch.setattr(llm_module.api_keys, "_zhipu_key", "test-key")
+    monkeypatch.delenv("ZHIPU_BASE_URL", raising=False)
+
+    client._init_zhipu_client()
+
+    assert captured["api_key"] == "test-key"
+    assert captured["base_url"] == "https://open.bigmodel.cn/api/paas/v4/"
+    assert captured["timeout"] == 17.0
+    assert captured["max_retries"] == 0
+    assert client._provider_states[LLMProvider.ZHIPU].client is fake_sdk_client
+
+
 def trace_records(caplog):
     records = []
     for record in caplog.records:

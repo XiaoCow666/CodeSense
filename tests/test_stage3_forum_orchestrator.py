@@ -126,21 +126,9 @@ def _coverage_entry(
     }
 
 
-def test_teacher_signal_sets_next_student_intent_and_next_turn_uses_current_message():
+def test_teacher_answers_without_scheduling_and_student_uses_current_explanation():
     runtime, model, _ = make_runtime(
         decisions=[
-            AgentDecision(tool_calls=[
-                ToolCall("probe-1", "request_student_probe", {
-                    "concept": "循环边界",
-                    "dimension": "edge_case",
-                    "goal": "检查用户能否解释边界情况",
-                }),
-                ToolCall("probe-2", "request_student_probe", {
-                    "concept": "不变量",
-                    "dimension": "core",
-                    "goal": "这条信号不应进入公开结果",
-                }),
-            ]),
             AgentDecision(message="因为 `i <= n` 会多走一步，所以会访问到越界索引。"),
             AgentDecision(tool_calls=[ToolCall("assess-1", "assess_teaching_progress", {
                 "assessment": "covered",
@@ -162,30 +150,21 @@ def test_teacher_signal_sets_next_student_intent_and_next_turn_uses_current_mess
     assert result.primary.success is True
     assert "i <= n" in result.primary.response
     assert "越界索引" in result.primary.response
-    assert result.primary.internal_signals == {
-        "student_probe": {
-            "concept": "循环边界",
-            "dimension": "edge_case",
-            "goal": "检查用户能否解释边界情况",
-        }
-    }
+    assert result.primary.internal_signals == {}
     assert result.interventions == []
-    assert len(model.calls) == 2
+    assert len(model.calls) == 1
     state = runtime.memory.load(runtime.session.id).state
-    assert state.student_probe_intent == {
-        "concept": "循环边界",
-        "dimension": "edge_case",
-        "goal": "检查用户能否解释边界情况",
-    }
+    assert state.student_probe_intent is None
 
     second = orchestrator.handle_user_message(
         "因为 i < n 会在碰到非法索引前停止，所以最后一个合法位置是 n - 1。",
-        target_role=Stage3Target.AUTO,
+        target_role=Stage3Target.STUDENT_AGENT,
         request_id="student-1",
     )
     assert second.primary.success is True
     assert second.primary.agent is AgentRole.STUDENT_AGENT
     assert second.primary.response == "赵一，你能解释一下为什么最后一个合法索引是 n - 1 吗？"
+    assert "因为 i < n 会在碰到非法索引前停止" in model.calls[1]["context"]
     student_context = json.loads(model.calls[-1]["context"])
     assert "i <= n" in json.dumps(student_context, ensure_ascii=False)
     assert "越界索引" in json.dumps(student_context, ensure_ascii=False)
@@ -560,6 +539,45 @@ def test_incomplete_student_answer_is_handed_to_teacher_without_repeating_studen
     assert not any(item["source_role"] == "student_agent" for item in current_events)
 
 
+def test_explicit_xiaoming_message_is_never_answered_by_teacher():
+    runtime, _, _ = make_runtime(
+        decisions=[AgentDecision(message="我没有听懂，你能换一种方式说明吗？")],
+    )
+    runtime.memory.append_event(
+        runtime.session.id,
+        "state_snapshot",
+        "student_agent",
+        metadata={"state": {
+            "pending_probe": {
+                "concept": "循环边界",
+                "dimension": "core",
+                "question": "请解释循环边界。",
+            }
+        }},
+    )
+    orchestrator = Stage3Orchestrator(runtime)
+    # Force the condition that previously rerouted unclear learner text to
+    # Teacher; an explicit Xiaoming target must still keep Xiaoming speaking.
+    orchestrator._student_answer_needs_teacher = lambda message: True
+
+    result = orchestrator.handle_user_message(
+        "我还没说明白。",
+        target_role=AgentRole.STUDENT_AGENT,
+        request_id="explicit-xiaoming-1",
+    )
+
+    assert result.primary.success is True
+    assert result.primary.agent is AgentRole.STUDENT_AGENT
+    assert result.routing is not None
+    assert result.routing.selected_role is AgentRole.STUDENT_AGENT
+    assert result.routing.selection_source == "explicit"
+    current_events = [
+        item for item in runtime.memory.forum_events(runtime.session.id)
+        if item["request_id"] == "explicit-xiaoming-1"
+    ]
+    assert [item["source_role"] for item in current_events] == ["user", "student_agent"]
+
+
 def test_legacy_student_probe_history_also_hands_incomplete_answer_to_teacher():
     runtime, model, _ = make_runtime(
         decisions=[AgentDecision(message="先补充这里的关键知识，再继续。")],
@@ -608,9 +626,9 @@ def test_legacy_student_probe_history_also_hands_incomplete_answer_to_teacher():
 def test_repeated_public_reply_is_retried_with_a_new_angle():
     runtime, model, _ = make_runtime(
         decisions=[
-            AgentDecision(message="请解释一下 N=1 时应该输出什么。"),
-            AgentDecision(message="请解释一下 N=1 时应该输出什么。"),
-            AgentDecision(message="很好，你已经说明了 N=1 的输出；请再用 N=2 举例。"),
+            AgentDecision(message="N=1 时只需要输出初始项 0。"),
+            AgentDecision(message="N=1 时只需要输出初始项 0。"),
+            AgentDecision(message="N=2 时输出前两个初始项 0 和 1，循环不需要再生成新项。"),
         ],
     )
     orchestrator = Stage3Orchestrator(runtime)
@@ -626,10 +644,11 @@ def test_repeated_public_reply_is_retried_with_a_new_angle():
         request_id="teacher-duplicate-2",
     )
 
-    assert first.primary.response == "请解释一下 N=1 时应该输出什么。"
-    assert second.primary.response == "很好，你已经说明了 N=1 的输出；请再用 N=2 举例。"
+    assert first.primary.response == "N=1 时只需要输出初始项 0。"
+    assert second.primary.response == "N=2 时输出前两个初始项 0 和 1，循环不需要再生成新项。"
     assert len(model.calls) == 3
-    assert "公开回复与本角色上一条公开回复重复" in model.calls[2]["system_prompt"]
+    assert "当前难点给出新的、直接的解释" in model.calls[2]["system_prompt"]
+    assert "不要反问" in model.calls[2]["system_prompt"]
 
 
 def test_duplicate_guard_compares_sanitized_teacher_replies():
@@ -637,7 +656,7 @@ def test_duplicate_guard_compares_sanitized_teacher_replies():
         decisions=[
             AgentDecision(message="小明，我也懂了。"),
             AgentDecision(message="我也会了。"),
-            AgentDecision(message="我会根据你刚刚的回答换一个角度检查。"),
+            AgentDecision(message="输入为 0 表示没有数列项需要输出，同时不能访问第一项。"),
         ],
     )
     orchestrator = Stage3Orchestrator(runtime)
@@ -653,10 +672,10 @@ def test_duplicate_guard_compares_sanitized_teacher_replies():
         request_id="teacher-sanitized-duplicate-2",
     )
 
-    assert first.primary.response == "我会继续从教师角度检查你的理解；如需同伴提问，系统会单独展示。"
-    assert second.primary.response == "我会根据你刚刚的回答换一个角度检查。"
+    assert first.primary.response == "在教的过程中有任何问题不懂都可以问我，我会从老师的角度直接帮你讲清楚。"
+    assert second.primary.response == "输入为 0 表示没有数列项需要输出，同时不能访问第一项。"
     assert len(model.calls) == 3
-    assert "公开回复与本角色上一条公开回复重复" in model.calls[2]["system_prompt"]
+    assert "当前难点给出新的、直接的解释" in model.calls[2]["system_prompt"]
 
 
 def test_teacher_fallback_acknowledges_new_input_instead_of_replaying_one_template():
@@ -685,7 +704,7 @@ def test_teacher_fallback_acknowledges_new_input_instead_of_replaying_one_templa
     assert len(model.calls) == 2
 
 
-def test_repeated_teacher_probe_calls_are_bounded_with_a_public_reply():
+def test_teacher_help_turn_cannot_schedule_xiaoming_even_if_model_requests_it():
     probe_decisions = [
         AgentDecision(tool_calls=[ToolCall(
             f"probe-{index}",
@@ -698,7 +717,7 @@ def test_repeated_teacher_probe_calls_are_bounded_with_a_public_reply():
         )])
         for index in range(1, 5)
     ]
-    runtime, _, _ = make_runtime(decisions=probe_decisions)
+    runtime, model, _ = make_runtime(decisions=probe_decisions)
 
     result = Stage3Orchestrator(runtime).handle_user_message(
         "老师，请让小明检查这个边界。",
@@ -710,9 +729,11 @@ def test_repeated_teacher_probe_calls_are_bounded_with_a_public_reply():
     assert result.primary.response
     assert result.primary.error_code is None
     assert result.interventions == []
+    assert runtime.memory.load(runtime.session.id).state.student_probe_intent is None
+    assert len(model.calls) == 1
 
 
-def test_teacher_probe_intent_is_consumed_by_the_next_current_student_turn():
+def test_explicit_student_panel_creates_its_own_probe_without_teacher_scheduling():
     runtime, _, _ = make_runtime(
         decisions=[
             AgentDecision(tool_calls=[ToolCall("probe-1", "request_student_probe", {
@@ -720,8 +741,6 @@ def test_teacher_probe_intent_is_consumed_by_the_next_current_student_turn():
                 "dimension": "edge_case",
                 "goal": "检查用户能否解释边界情况",
             })]),
-            AgentDecision(message="老师已安排我从当前边界继续检查。"),
-            AgentDecision(message="赵一，请结合一个具体输入说说 N=0 时会输出什么，以及为什么。"),
         ],
     )
 
@@ -734,14 +753,10 @@ def test_teacher_probe_intent_is_consumed_by_the_next_current_student_turn():
     assert result.primary.success is True
     assert result.interventions == []
     state = runtime.memory.load(runtime.session.id).state
-    assert state.student_probe_intent == {
-        "concept": "循环边界",
-        "dimension": "edge_case",
-        "goal": "检查用户能否解释边界情况",
-    }
+    assert state.student_probe_intent is None
     second = Stage3Orchestrator(runtime).handle_user_message(
-        "好的，我来回应这个问题。",
-        target_role=Stage3Target.AUTO,
+        "小明，我先从题目开始教你。",
+        target_role=Stage3Target.STUDENT_AGENT,
         request_id="teacher-trigger-current-2",
     )
     assert second.primary.success is True
@@ -749,10 +764,9 @@ def test_teacher_probe_intent_is_consumed_by_the_next_current_student_turn():
     assert second.primary.response == (
         "赵一，我还不太会“循环边界”。你可以用简单的话告诉我这道题应该怎么处理吗？"
     )
-    # The Teacher's first decision requests the probe; its bounded public
-    # response is the second Teacher decision.  The Student opening itself is
-    # deterministic and does not consume a provider call.
-    assert len(runtime.model.calls) == 2
+    # The Teacher request is discarded at the role boundary. The explicit
+    # Xiaoming panel deterministically prepares its own first concept target.
+    assert len(runtime.model.calls) == 1
     assert runtime.memory.load(runtime.session.id).state.pending_probe["question"] == second.primary.response
     assert len([item for item in runtime.memory.forum_events(runtime.session.id) if item["request_id"] == "teacher-trigger-current-2"]) == 2
 
@@ -760,12 +774,7 @@ def test_teacher_probe_intent_is_consumed_by_the_next_current_student_turn():
 def test_student_targeted_explanation_enters_student_context_with_server_side_provenance():
     runtime, model, _ = make_runtime(
         decisions=[
-            AgentDecision(tool_calls=[ToolCall("probe-1", "request_student_probe", {
-                "concept": "循环边界",
-                "dimension": "core",
-                "goal": "先检查用户能否解释边界条件",
-            })]),
-            AgentDecision(message="先看循环边界。"),
+            AgentDecision(message="循环边界决定最后一个可访问位置，i < n 可以避免访问越界。"),
             AgentDecision(tool_calls=[ToolCall("assess-1", "assess_teaching_progress", {
                 "assessment": "covered",
                 "evidence": "因为 i < n 会在碰到非法索引前停止，所以最后一个合法位置是 n - 1。",
@@ -789,13 +798,13 @@ def test_student_targeted_explanation_enters_student_context_with_server_side_pr
         request_id="student-1",
     )
 
-    assert first.primary.response == "先看循环边界。"
+    assert first.primary.response == "循环边界决定最后一个可访问位置，i < n 可以避免访问越界。"
     assert second.primary.success is True
     assert second.primary.response == "赵一，你再说说这个边界为什么不会漏掉最后一个元素？"
 
     student_context = model.calls[2]["context"]
     assert "因为 i < n 会在碰到非法索引前停止，所以最后一个合法位置是 n - 1。" in student_context
-    assert "先看循环边界。" in student_context
+    assert "循环边界决定最后一个可访问位置" in student_context
 
     forum_events = runtime.memory.forum_events(runtime.session.id)
     user_event = next(item for item in forum_events if item["request_id"] == "student-1" and item["source_role"] == "user")
@@ -979,7 +988,7 @@ def test_student_ready_state_auto_generates_buggy_attempt_from_same_request_flow
     assert code_review_event["parent_request_id"] == "student-ready-1"
 
 
-def test_runtime_signal_boundary_discards_extra_private_signal_keys():
+def test_teacher_role_boundary_discards_student_probe_tool_before_execution():
     runtime, _, _ = make_runtime(
         decisions=[
             AgentDecision(tool_calls=[ToolCall("probe-1", "request_student_probe", {
@@ -1020,13 +1029,8 @@ def test_runtime_signal_boundary_discards_extra_private_signal_keys():
         request_id="signal-boundary-1",
     )
 
-    assert result.internal_signals == {
-        "student_probe": {
-            "concept": "循环边界",
-            "dimension": "core",
-            "goal": "检查用户能否解释边界情况",
-        }
-    }
+    assert result.internal_signals == {}
+    assert runtime.memory.load(runtime.session.id).state.student_probe_intent is None
     dumped = json.dumps(result.internal_signals, ensure_ascii=False)
     assert "reference_code" not in dumped
     assert "hidden_code" not in dumped

@@ -863,12 +863,12 @@ def initialize_code_advisor() -> bool:
                 # 检查是否安装了必要的包
                 try:
                     if api_keys.has_zhipu:
-                        import zhipuai
-                        logger.info("智谱AI SDK已安装")
+                        import openai
+                        logger.info("智谱 OpenAI 兼容客户端已安装")
                 except ImportError:
-                    logger.warning("未安装智谱AI SDK (zhipuai)")
+                    logger.warning("未安装 OpenAI SDK")
                     if api_keys.has_zhipu:
-                        logger.warning("尽管设置了ZHIPU_API_KEY，但由于未安装SDK，将无法使用智谱AI")
+                        logger.warning("尽管设置了ZHIPU_API_KEY，但由于未安装 OpenAI SDK，将无法使用智谱AI")
 
                 try:
                     if api_keys.has_openai:

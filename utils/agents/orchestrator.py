@@ -59,6 +59,7 @@ class Stage3Orchestrator:
         reply_to_event_id: Optional[str] = None,
     ) -> ForumTurnResult:
         requested_role = _normalize_target_role(target_role)
+        explicit_student_target = requested_role is AgentRole.STUDENT_AGENT
         intent = self._recognize_intent(message, reply_to_event_id)
         if requested_role is Stage3Target.AUTO and self._ready_for_code():
             # Once the server-side teaching gate is open, no new Teacher
@@ -75,13 +76,23 @@ class Stage3Orchestrator:
             )
         if role is AgentRole.STUDENT_AGENT:
             if not self._ready_for_code() and not self._ensure_student_turn_target(request_id):
-                # A Student answer/ask without a server-authorized target is
-                # not safe to invent.  Keep the turn single-speaker and fall
-                # back to Teacher when no concept remains available.
-                role = AgentRole.TEACHER_AGENT
-                selection_source = "student_target_unavailable"
+                if explicit_student_target:
+                    # The learner deliberately used Xiaoming's composer.  Do
+                    # not let a missing scheduling hint silently move the
+                    # message to the Teacher panel; Xiaoming remains the
+                    # public speaker and can ask the learner to clarify.
+                    selection_source = "explicit_student_without_target"
+                else:
+                    # Auto-routing may still fall back to Teacher when no
+                    # server-owned Student target can be prepared.
+                    role = AgentRole.TEACHER_AGENT
+                    selection_source = "student_target_unavailable"
         input_kind = "chat"
-        if role is AgentRole.STUDENT_AGENT and self._student_answer_needs_teacher(message):
+        if (
+            role is AgentRole.STUDENT_AGENT
+            and not explicit_student_target
+            and self._student_answer_needs_teacher(message)
+        ):
             # Xiaoming is a peer, not a second teacher.  Once the learner's
             # reply shows a knowledge gap, hand this same current turn to the
             # Teacher.  The Student does not get a chance to repeat its old

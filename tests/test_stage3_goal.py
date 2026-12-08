@@ -80,6 +80,46 @@ def test_stage3_user_goal_uses_effective_questions_as_visible_progress():
     assert "有效提问 3/4" in goal["progress_detail"]
 
 
+def test_each_valid_student_message_adds_progress_without_changing_completion_gates():
+    common = {
+        "key_concepts": ["输入", "循环边界", "输出"],
+        "coverage_summary": {
+            "coverage_score": 0.0,
+            "ready_for_code": False,
+            "unresolved_concepts": ["输入", "循环边界", "输出"],
+            "concept_coverage": [],
+        },
+    }
+
+    first = build_stage3_user_goal(
+        **common,
+        engagement_summary={
+            "effective_message_count": 1,
+            "effective_question_count": 0,
+            "effective_question_target": 4,
+            "active_message_count": 1,
+            "active_seconds": 0,
+            "active_target_seconds": 600,
+        },
+    )
+    second = build_stage3_user_goal(
+        **common,
+        engagement_summary={
+            "effective_message_count": 2,
+            "effective_question_count": 0,
+            "effective_question_target": 4,
+            "active_message_count": 2,
+            "active_seconds": 0,
+            "active_target_seconds": 600,
+        },
+    )
+
+    assert first["progress_percent"] == 1
+    assert second["progress_percent"] == 2
+    assert first["status"] == second["status"] == "in_progress"
+    assert first["steps"][-1]["status"] == second["steps"][-1]["status"] == "todo"
+
+
 def test_stage3_user_goal_explains_question_based_completion():
     goal = build_stage3_user_goal(
         key_concepts=["输入", "循环边界", "输出"],

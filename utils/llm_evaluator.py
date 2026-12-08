@@ -54,18 +54,18 @@ class LLMEvaluator:
             try:
                 # 修改导入流程增加更详细的异常处理
                 try:
-                    from zhipuai import ZhipuAI
+                    from openai import OpenAI
                 except ImportError as e:
                     print("\n======== 智谱AI API依赖错误 ========")
-                    print("未安装zhipuai库，无法使用智谱AI功能。")
+                    print("未安装openai库，无法使用智谱 OpenAI 兼容接口。")
                     print("请执行以下命令安装依赖：")
-                    print("pip install zhipuai")
+                    print("pip install openai")
                     print("或者")
-                    print("pip install -U zhipuai --user")
+                    print("pip install -U openai --user")
                     print("安装后重新启动应用。")
                     print("如果问题仍然存在，请检查是否存在多个Python环境，确保在正确的环境中安装。")
                     print("======================================\n")
-                    raise ImportError("未正确安装zhipuai库") from e
+                    raise ImportError("未正确安装openai库") from e
 
                 api_key = api_keys.zhipu_key
                 if not api_key:
@@ -78,7 +78,13 @@ class LLMEvaluator:
                     print("set ZHIPU_API_KEY=您的智谱AI API密钥 (Windows)")
                     print("==============================\n")
                     raise ValueError("未设置ZHIPU_API_KEY环境变量")
-                self.client = ZhipuAI(api_key=api_key)
+                self.client = OpenAI(
+                    api_key=api_key,
+                    base_url=os.environ.get(
+                        'ZHIPU_BASE_URL',
+                        'https://open.bigmodel.cn/api/paas/v4/',
+                    ),
+                )
                 print("[OK] 智谱AI客户端初始化成功")
             except Exception as e:
                 print(f"[WARN] 智谱AI初始化失败: {type(e).__name__}")

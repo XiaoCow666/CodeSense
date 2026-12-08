@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 import secrets
-import tempfile
 import threading
 import time
 import gc
@@ -37,9 +36,22 @@ _CLEANUP_INTERVAL = timedelta(minutes=1)
 
 
 def _demo_root() -> Path:
-    root = Path(tempfile.gettempdir()) / "codesense-demo-runs"
+    """Return the worktree-local directory for disposable demo databases.
+
+    Demo runs are writable application state.  Keeping them beside this
+    checkout avoids depending on a shared system temp directory (which can
+    have incompatible ACLs on Windows) and prevents a PR process from sharing
+    runtime state with another checkout.
+    """
+
+    configured_root = os.environ.get("CODESENSE_DEMO_RUN_ROOT")
+    root = (
+        Path(configured_root).expanduser()
+        if configured_root
+        else Path(__file__).resolve().parents[1] / "instance" / "demo-runs"
+    )
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return root
+    return root.resolve()
 
 
 def _validate_run_id(run_id: str) -> str:

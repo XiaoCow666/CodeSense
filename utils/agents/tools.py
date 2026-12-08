@@ -115,6 +115,10 @@ class ToolRegistry:
     def register(self, definition: ToolDefinition) -> None:
         self._definitions[definition.name] = definition
 
+    def unregister(self, name: str) -> None:
+        """Remove a capability from one runtime-specific registry."""
+        self._definitions.pop(name, None)
+
     def specs_for(self, role: AgentRole) -> List[Dict[str, Any]]:
         return [
             definition.public_spec()

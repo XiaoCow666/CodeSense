@@ -171,6 +171,110 @@ def test_stage3_forum_ignores_client_claimed_completion_fields(stage3_forum_cont
         ).count() == 0
 
 
+def test_stage3_progress_keeps_server_high_water_and_retains_invalid_messages(stage3_forum_context):
+    app, _, session_id, _ = stage3_forum_context
+    started = datetime(2026, 11, 22, 8, 0, 0)
+    messages = [
+        "为什么循环条件要写成 i 小于 n？",
+        "好的",
+    ]
+
+    with app.app_context():
+        session = db.session.get(ThinkingSession, session_id)
+        session.stage3_progress_high_water = 60
+        for index, message in enumerate(messages, start=1):
+            db.session.add(ThinkingStageLog(
+                session_id=session_id,
+                stage=3,
+                event_type="agent_user_message",
+                role="student",
+                content=message,
+                metadata_json=json.dumps({"request_id": f"monotonic-{index}"}),
+                created_at=started + timedelta(minutes=index),
+            ))
+        db.session.commit()
+
+        first_goal = thinking_routes._stage3_user_goal(session_id)
+        assert first_goal["progress_percent"] == 60
+        payload = thinking_routes._stage3_payload_with_goal(
+            {},
+            session,
+            runtime=SimpleNamespace(public_user_goal=lambda: {"progress_percent": 0}),
+        )
+        assert payload["user_goal"]["progress_percent"] == 60
+        assert ThinkingStageLog.query.filter_by(
+            session_id=session_id,
+            event_type="agent_user_message",
+        ).count() == 2
+
+        for index, message in enumerate((
+            "输入为零时应该怎么处理这个边界？",
+            "如何保证每轮循环都更新当前结果？",
+        ), start=3):
+            db.session.add(ThinkingStageLog(
+                session_id=session_id,
+                stage=3,
+                event_type="agent_user_message",
+                role="student",
+                content=message,
+                metadata_json=json.dumps({"request_id": f"monotonic-{index}"}),
+                created_at=started + timedelta(minutes=index),
+            ))
+        db.session.commit()
+
+        second_goal = thinking_routes._stage3_user_goal(session_id)
+        db.session.commit()
+        saved = db.session.get(ThinkingSession, session_id)
+        assert second_goal["progress_percent"] == 78
+        assert saved.stage3_progress_high_water == 78
+
+
+def test_valid_messages_raise_progress_even_when_only_one_agent_is_used(stage3_forum_context):
+    app, _, session_id, _ = stage3_forum_context
+    started = datetime(2026, 12, 6, 8, 0, 0)
+    assessment = {
+        "source": thinking_routes.ASSESSMENT_SOURCE,
+        "version": thinking_routes.ASSESSMENT_VERSION,
+        "valid_message": True,
+        "valid_question": False,
+        "reason": "relevant_explanation",
+        "intent": "explain_concept",
+    }
+
+    with app.app_context():
+        for index, message in enumerate((
+            "我会先读取输入，再用循环逐项更新当前结果。",
+            "循环结束后输出最终结果，并单独检查输入为零的边界。",
+        ), start=1):
+            db.session.add(ThinkingStageLog(
+                session_id=session_id,
+                stage=3,
+                event_type="agent_user_message",
+                role="student",
+                content=message,
+                metadata_json=json.dumps({
+                    "request_id": f"one-agent-valid-{index}",
+                    "target_role": "student_agent",
+                    "engagement_assessment": assessment,
+                }),
+                # Keep both turns at the same timestamp so this assertion
+                # isolates the per-valid-message increment from active-time
+                # progress. Their database ids still provide stable order.
+                created_at=started,
+            ))
+            db.session.commit()
+
+            goal = thinking_routes._stage3_user_goal(session_id)
+            db.session.commit()
+            assert goal["progress_percent"] == index
+            assert goal["status"] == "in_progress"
+
+        saved = db.session.get(ThinkingSession, session_id)
+        assert saved.stage3_progress_high_water == 2
+        assert saved.stage3_completed is False
+        assert saved.status == "in_progress"
+
+
 def test_four_effective_questions_complete_stage_three_and_the_session(stage3_forum_context):
     app, _, session_id, _ = stage3_forum_context
     started = datetime(2026, 11, 22, 8, 0, 0)

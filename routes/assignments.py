@@ -70,7 +70,7 @@ from services.assignment_learning_resources import (
 )
 from io import BytesIO, StringIO
 import csv
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, or_, select
 import traceback  # 添加traceback模块
 import os
 import json
@@ -945,7 +945,10 @@ def student_assignments():
                     ThinkingSession.student_id == student_id,
                     ThinkingSession.assignment_id.in_(assignment_ids),
                     ThinkingSession.status == 'completed',
-                    ThinkingSession.stage3_completed.is_(True),
+                    or_(
+                        ThinkingSession.stage3_completed.is_(True),
+                        ThinkingSession.learning_path == 'custom_32',
+                    ),
                 ).distinct().all()
             }
 

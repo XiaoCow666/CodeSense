@@ -25,6 +25,57 @@ _MAX_ERROR_DETAIL_LEN = 500
 _WINDOWS_CREATE_SUSPENDED = 0x00000004
 
 
+def _sandbox_environment(work_dir: str, compiler: str = '') -> Dict[str, str]:
+    """Build a minimal child environment without application credentials."""
+
+    source = os.environ
+    env: Dict[str, str] = {}
+    for name in ('SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT'):
+        value = source.get(name)
+        if value:
+            env[name] = value
+
+    path_parts = []
+    if compiler:
+        compiler_dir = os.path.dirname(os.path.abspath(compiler))
+        if compiler_dir:
+            path_parts.append(compiler_dir)
+    if source.get('PATH'):
+        path_parts.append(source['PATH'])
+    elif os.defpath:
+        path_parts.append(os.defpath)
+    env['PATH'] = os.pathsep.join(path_parts)
+
+    # Keep all conventional home/temp lookups inside the disposable work dir.
+    env['HOME'] = work_dir
+    env['USERPROFILE'] = work_dir
+    env['TMP'] = work_dir
+    env['TEMP'] = work_dir
+    env['TMPDIR'] = work_dir
+    env['LANG'] = 'C.UTF-8'
+    env['LC_ALL'] = 'C.UTF-8'
+    return env
+
+
+def _local_execution_enabled(explicit_value=None) -> bool:
+    if explicit_value is not None:
+        return bool(explicit_value)
+    try:
+        from flask import current_app, has_app_context
+
+        if has_app_context():
+            return bool(current_app.config.get('LOCAL_CODE_EXECUTION_ENABLED', False))
+    except (ImportError, RuntimeError):
+        pass
+
+    config_name = (
+        os.environ.get('CODESENSE_CONFIG')
+        or os.environ.get('FLASK_CONFIG')
+        or 'development'
+    ).strip().lower()
+    return config_name not in {'production', 'prod'}
+
+
 def _normalize_output(s: str) -> str:
     """标准化输出：统一换行符、去除行尾空白、去除末尾空行"""
     s = s.replace('\r\n', '\n').replace('\r', '\n')
@@ -487,10 +538,9 @@ def compile_cpp(source_code: str, work_dir: str) -> Tuple[bool, str, str]:
         f.write(source_code)
 
     try:
-        # 注入编译器目录到 PATH，解决 Windows 下 DLL 缺失问题
-        env = os.environ.copy()
-        compiler_dir = os.path.dirname(compiler)
-        env['PATH'] = compiler_dir + os.pathsep + env.get('PATH', '')
+        # Only PATH and OS bootstrap variables are inherited. Application
+        # credentials (database, AI, SMTP, session secrets) never reach g++.
+        env = _sandbox_environment(work_dir, compiler)
 
         completed = _run_bounded_process(
             [compiler, src_path, '-o', exe_path, '-std=c++17', '-O2', '-Wall'],
@@ -534,11 +584,9 @@ def _run_single_test_command(
         'termination_reason': None,
     }
     try:
-        # 运行编译后的程序（同样注入 PATH，解决运行时 DLL 依赖问题）
-        env = os.environ.copy()
+        # Student programs receive the same credential-free environment.
         compiler = _find_compiler()
-        if compiler:
-            env['PATH'] = os.path.dirname(compiler) + os.pathsep + env.get('PATH', '')
+        env = _sandbox_environment(work_dir, compiler or '')
 
         completed = _run_bounded_process(
             command,
@@ -597,7 +645,12 @@ def run_single_test(exe_path: str, input_data: str, expected_output: str, work_d
     )
 
 
-def run_test_cases(source_code: str, test_cases: List[Dict]) -> Dict:
+def run_test_cases(
+    source_code: str,
+    test_cases: List[Dict],
+    *,
+    local_execution_enabled=None,
+) -> Dict:
     """
     主入口：编译并对所有测试用例运行代码。
 
@@ -624,6 +677,20 @@ def run_test_cases(source_code: str, test_cases: List[Dict]) -> Dict:
             'passed': 0,
             'total': 0,
             'status': 'no_cases',
+            'details': [],
+        }
+
+    if not _local_execution_enabled(local_execution_enabled):
+        return {
+            'compiler_available': False,
+            'compile_success': False,
+            'compile_error': (
+                '生产环境已禁止在应用主机直接运行学生代码。'
+                '请由管理员接入独立容器或虚拟机评测服务。'
+            ),
+            'passed': 0,
+            'total': len(test_cases),
+            'status': 'unavailable',
             'details': [],
         }
 
