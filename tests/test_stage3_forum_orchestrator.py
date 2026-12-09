@@ -103,6 +103,13 @@ def make_runtime(*, decisions=None, buggy_code_generator=None, model=None):
     return runtime, model, event_store
 
 
+def assert_contextual_student_opening(message):
+    assert message.startswith("赵一，")
+    assert "循环边界" in message
+    assert message.count("？") == 1
+    assert "我还不太会" not in message
+
+
 def _coverage_entry(
     concept,
     *,
@@ -216,9 +223,7 @@ def test_auto_mode_chooses_one_speaker_and_does_not_create_a_second_reply():
     assert result.primary.success is True
     assert result.primary.agent is AgentRole.STUDENT_AGENT
     assert result.interventions == []
-    assert result.primary.response == (
-        "赵一，我还不太会“循环边界”。你可以用简单的话告诉我这道题应该怎么处理吗？"
-    )
+    assert_contextual_student_opening(result.primary.response)
     assert len(model.calls) == 0
     assert runtime.memory.load(runtime.session.id).state.pending_probe["question"] == result.primary.response
     forum_events = runtime.memory.forum_events(runtime.session.id)
@@ -259,9 +264,7 @@ def test_auto_intent_routes_a_student_question_with_a_server_owned_probe():
     assert result.routing is not None
     assert result.routing.intent.name == "ask_student"
     assert result.routing.selection_source == "intent"
-    assert result.primary.response == (
-        "赵一，我还不太会“循环边界”。你可以用简单的话告诉我这道题应该怎么处理吗？"
-    )
+    assert_contextual_student_opening(result.primary.response)
     assert len(model.calls) == 0
     assert runtime.memory.load(runtime.session.id).state.pending_probe["question"] == result.primary.response
 
@@ -294,9 +297,7 @@ def test_auto_mode_yields_after_two_consecutive_public_teacher_turns():
 
     assert result.primary.success is True
     assert result.primary.agent is AgentRole.STUDENT_AGENT
-    assert result.primary.response == (
-        "赵一，我还不太会“循环边界”。你可以用简单的话告诉我这道题应该怎么处理吗？"
-    )
+    assert_contextual_student_opening(result.primary.response)
     assert len(model.calls) == 2
 
 
@@ -467,9 +468,7 @@ def test_student_public_response_addresses_the_real_learner_not_its_own_persona(
         request_id="student-name-1",
     )
 
-    assert result.primary.response == (
-        "赵一，我还不太会“循环边界”。你可以用简单的话告诉我这道题应该怎么处理吗？"
-    )
+    assert_contextual_student_opening(result.primary.response)
     assert model.calls == []
     assert runtime.memory.load(runtime.session.id).state.pending_probe["question"] == result.primary.response
 
@@ -487,9 +486,7 @@ def test_student_opens_as_a_peer_and_waits_for_the_learner_answer():
 
     assert result.primary.success is True
     assert result.primary.agent is AgentRole.STUDENT_AGENT
-    assert result.primary.response == (
-        "赵一，我还不太会“循环边界”。你可以用简单的话告诉我这道题应该怎么处理吗？"
-    )
+    assert_contextual_student_opening(result.primary.response)
     assert model.calls == []
     state = runtime.memory.load(runtime.session.id).state
     assert state.student_probe_intent is None
@@ -761,9 +758,7 @@ def test_explicit_student_panel_creates_its_own_probe_without_teacher_scheduling
     )
     assert second.primary.success is True
     assert second.primary.agent is AgentRole.STUDENT_AGENT
-    assert second.primary.response == (
-        "赵一，我还不太会“循环边界”。你可以用简单的话告诉我这道题应该怎么处理吗？"
-    )
+    assert_contextual_student_opening(second.primary.response)
     # The Teacher request is discarded at the role boundary. The explicit
     # Xiaoming panel deterministically prepares its own first concept target.
     assert len(runtime.model.calls) == 1

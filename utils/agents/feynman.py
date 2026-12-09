@@ -41,6 +41,11 @@ from .loop import (
 from .memory import EventRecord, EventStore, MemorySnapshot, MemoryStore, SqlAlchemyEventStore
 from .model import DecisionModel, StructuredDecisionModel
 from .crewai_adapter import build_stage3_decision_model
+from .dialogue_style import (
+    build_student_probe_followup,
+    build_student_probe_opening,
+    dialogue_style_profile,
+)
 from .tools import (
     BuggyCodeGenerator,
     FixEvaluator,
@@ -74,6 +79,8 @@ TEACHER_SPEC = AgentSpec(
         "最好给一个具体输入例子，不得只把问题原样抛回给学习者。"
         "当上下文 validation_only 为 true 时，当前任务是验证 proposed_approach 能否编程实现；"
         "答疑必须围绕这条思路的步骤、正确性、复杂度和边界，不要擅自替换成标准解法。"
+        "表达方式必须结合当前学习者的具体问题、作业内容和最近对话变化；首句直接承接其用词或卡点，"
+        "不要连续使用相同开场，也不要套用与当前内容无关的固定话术。"
         "只有在工具返回的服务端条件满足时才调用 complete_goal。"
     ),
     fallback_message="在教的过程中有任何问题不懂都可以问我。",
@@ -90,15 +97,17 @@ STUDENT_SPEC = AgentSpec(
         "服务端上下文中的 coverage 是唯一的学习进度依据：收到具体解释后，优先调用 assess_teaching_progress，"
         "评估的是当前用户实际回答是否覆盖 pending_probe；不要只因为你上一轮提过问题就判为 partial。"
         "如果回答同时给出关键事实、代码关系和原因，应判为 covered；只有缺少关键事实或原因时才判为 partial。"
-        "每个新的 student_probe_intent 首轮先以同学小明的口吻承认‘我还不太会’，"
-        "请学习者用简单的话教你怎么处理这道题；这一轮不要先考察边界、循环或输出细节。"
+        "每个新的 student_probe_intent 首轮以同学小明的口吻自然说明自己具体哪里没听懂，"
+        "措辞必须结合当前概念、作业和最近对话，不得固定使用‘我还不太会’或同一个开场模板；"
+        "请学习者用简单的话教你怎么处理这道题，这一轮不要先考察边界、循环或输出细节。"
         "如果学习者对小明的问题表示不会、不懂、答不完整或继续提问，不要重复同一个问题，"
         "交由老师补充缺失知识；只有学习者给出具体解释后，才调用 assess_teaching_progress。"
         "不要重复已经问过的问题；应按 pending_probe 的概念和维度切换到下一个尚未覆盖的检查。"
         "当上下文 validation_only 为 true 时，围绕 proposed_approach 逐步确认核心步骤、正确性依据、"
         "复杂度和边界情况，目的是判断这条思路是否能编程实现；不要直接生成或要求修复代码。"
         "上下文中的 interaction_profile 是根据最近用户回复生成的确定性互动信号；必须遵守其中的 guidance。"
-        "每次先用一句话回应学习者刚刚教了什么，再只提出一个简短、具体的问题；问题应从其讲解中自然生长出来，"
+        "每次先用一句话回应学习者刚刚教了什么，首句要承接其刚才讲到的一个具体点，"
+        "并对照 role_memory 最近消息避免重复首句或问题句式；再只提出一个简短、具体的问题，问题应从其讲解中自然生长出来，"
         "例如继续确认题意、输入输出、边界、循环关系或真实应用场景，"
         "不要在同一轮同时问多个情形，也不要用‘我也懂了’代替对学习者的回应；"
         "非 validation_only 路线在 ready_for_code 为 true 时停止追问，让系统自动调用 generate_buggy_attempt。"
@@ -200,6 +209,7 @@ class _ForumRoleContextLoop(_RoleContextLoop):
 
     def __init__(self, **kwargs: Any) -> None:
         self._learner_name = _safe_learner_name(kwargs.pop("learner_name", None))
+        self._dialogue_seed = str(kwargs.pop("dialogue_seed", "stage3"))
         super().__init__(**kwargs)
         self._active_event_metadata: Dict[str, Any] = {}
         self._active_user_event_id: Optional[str] = None
@@ -321,8 +331,8 @@ class _ForumRoleContextLoop(_RoleContextLoop):
             target = self._student_probe_target(snapshot)
             if target is not None:
                 candidates = (
-                    _student_opening_question(target, self._learner_name),
-                    _fallback_student_probe_question(target, self._learner_name),
+                    _student_opening_question(target, self._learner_name, self._dialogue_seed),
+                    _fallback_student_probe_question(target, self._learner_name, self._dialogue_seed),
                     "我们换一个角度：请举一个具体输入，说明这条规则会怎样处理？",
                 )
                 for candidate in candidates:
@@ -565,9 +575,13 @@ class _ForumRoleContextLoop(_RoleContextLoop):
                 target = self._student_probe_target(snapshot)
                 decision = AgentDecision(
                     message=(
-                        _student_opening_question(target, self._learner_name)
+                        _student_opening_question(target, self._learner_name, self._dialogue_seed)
                         if target is not None
-                        else f"{self._learner_name}，我还不太会这道题。你可以用简单的话告诉我应该怎么处理吗？"
+                        else build_student_probe_opening(
+                            {"concept": "这道题", "dimension": "core"},
+                            self._learner_name,
+                            seed=self._dialogue_seed,
+                        )
                     )
                 )
             else:
@@ -818,6 +832,7 @@ class _ForumRoleContextLoop(_RoleContextLoop):
             return AgentDecision(message=_fallback_student_probe_question(
                 target,
                 self._learner_name,
+                self._dialogue_seed,
             ))
 
         if input_kind != "chat" or snapshot.state.phase != "student_dialogue":
@@ -827,6 +842,7 @@ class _ForumRoleContextLoop(_RoleContextLoop):
             return AgentDecision(message=_fallback_student_probe_question(
                 self._fallback_probe_target(snapshot) or target,
                 self._learner_name,
+                self._dialogue_seed,
             ))
 
         if _is_concrete_explanation(user_message):
@@ -850,6 +866,7 @@ class _ForumRoleContextLoop(_RoleContextLoop):
         return AgentDecision(message=_fallback_student_probe_question(
             target,
             self._learner_name,
+            self._dialogue_seed,
         ))
 
     @staticmethod
@@ -1144,6 +1161,11 @@ class DualFeynmanRuntime:
                 unregister("generate_buggy_attempt")
                 unregister("evaluate_fix")
         self.learner_name = _resolve_learner_name(session)
+        self.dialogue_seed = (
+            f"{getattr(session, 'id', '')}:"
+            f"{getattr(session, 'student_id', '')}:"
+            f"{getattr(assignment, 'id', '')}"
+        )
         self.specs = {TEACHER_SPEC.role: TEACHER_SPEC, STUDENT_SPEC.role: STUDENT_SPEC}
 
     def handle_chat(
@@ -1384,6 +1406,7 @@ class DualFeynmanRuntime:
             ),
             context_builder=lambda snapshot, input_kind: self._context_for(role, snapshot, input_kind),
             learner_name=self.learner_name,
+            dialogue_seed=self.dialogue_seed,
         )
 
     def _run_forced_tool(
@@ -1418,6 +1441,7 @@ class DualFeynmanRuntime:
             "proposed_approach": str(
                 getattr(self.session, "proposed_approach", "") or ""
             )[:10000],
+            "dialogue_style": dialogue_style_profile(self.dialogue_seed),
         }
         if role is AgentRole.TEACHER_AGENT:
             return {
@@ -1763,11 +1787,14 @@ def _replace_student_self_reference(response: str, learner_name: str) -> str:
 def _student_opening_question(
     target: Mapping[str, str],
     learner_name: str,
+    dialogue_seed: str = "stage3",
 ) -> str:
     """Start Xiaoming's turn as a peer asking to be taught."""
-    name = _safe_learner_name(learner_name)
-    concept = str(target.get("concept") or "这道题").strip()
-    return f"{name}，我还不太会“{concept}”。你可以用简单的话告诉我这道题应该怎么处理吗？"
+    return build_student_probe_opening(
+        target,
+        _safe_learner_name(learner_name),
+        seed=dialogue_seed,
+    )
 
 
 def _looks_like_probe_answer(value: str) -> bool:
@@ -1793,19 +1820,16 @@ def _looks_like_probe_answer(value: str) -> bool:
     )
 
 
-def _fallback_student_probe_question(target: Mapping[str, str], learner_name: str) -> str:
+def _fallback_student_probe_question(
+    target: Mapping[str, str],
+    learner_name: str,
+    dialogue_seed: str = "stage3",
+) -> str:
     """Create one learner-facing peer question without calling the provider."""
-    name = _safe_learner_name(learner_name)
-    concept = str(target.get("concept") or "这个概念").strip()
-    dimension = str(target.get("dimension") or "").strip()
-    questions = {
-        "core": f"{name}，请用自己的话说明“{concept}”在这道题里具体负责什么？",
-        "edge_case": f"{name}，换一个边界输入，说明“{concept}”会怎样处理，为什么？",
-        "application": f"{name}，请举一个具体输入或真实场景，说明“{concept}”怎样应用？",
-    }
-    return questions.get(
-        dimension,
-        f"{name}，请换一个具体例子说明“{concept}”如何应用？",
+    return build_student_probe_followup(
+        target,
+        _safe_learner_name(learner_name),
+        seed=dialogue_seed,
     )
 
 

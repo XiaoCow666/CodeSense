@@ -251,14 +251,21 @@ def test_start_session_seeds_teacher_help_and_xiaoming_assignment_openings(stage
     assert teacher_prompt["message_kind"] == "agent_message"
     assert teacher_prompt["visibility"] == "public"
     assert teacher_prompt["request_id"] == f"stage3-initial:{session_id}:teacher_agent"
-    assert teacher_prompt["content"] == "在教的过程中有任何问题不懂都可以问我。"
+    assert "student-1" in teacher_prompt["content"]
+    assert "循环练习" in teacher_prompt["content"]
     assert student_prompt["source_role"] == "student_agent"
     assert student_prompt["target_role"] == "user"
     assert student_prompt["message_kind"] == "student_probe"
     assert student_prompt["visibility"] == "public"
     assert student_prompt["request_id"] == f"stage3-initial:{session_id}:student_agent"
+    assert "student-1" in student_prompt["content"]
     assert "循环练习" in student_prompt["content"]
-    assert "这道题要解决什么问题" in student_prompt["content"]
+    assert student_prompt["content"].count("？") == 1
+    assert "我还不太会" not in student_prompt["content"]
+    assert response.json["forum_openings"] == {
+        "teacher": teacher_prompt["content"],
+        "student": student_prompt["content"],
+    }
 
     second_response = client.post(
         "/thinking/api/start_session",
@@ -300,8 +307,10 @@ def test_start_session_migrates_legacy_system_teacher_opening_without_touching_u
     assert response.status_code == 200
     history = response.json["forum_history"]
     assert [item["source_role"] for item in history] == ["teacher_agent", "student_agent"]
-    assert history[0]["content"] == "在教的过程中有任何问题不懂都可以问我。"
-    assert "这道题要解决什么问题" in history[1]["content"]
+    assert "student-1" in history[0]["content"]
+    assert "循环练习" in history[0]["content"]
+    assert "student-1" in history[1]["content"]
+    assert history[1]["content"].count("？") == 1
 
 
 def test_start_session_safely_maps_production_and_malformed_coverage_fields(stage3_restore_context):
