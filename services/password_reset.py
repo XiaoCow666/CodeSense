@@ -10,6 +10,7 @@ from email.message import EmailMessage
 from flask import current_app, url_for
 
 from models import PasswordResetToken, User, db
+from utils.public_url import normalize_public_base_url
 
 
 class MailConfigurationError(RuntimeError):
@@ -207,7 +208,10 @@ def consume_password_reset_token(raw_token, new_password):
 def build_password_reset_url(raw_token):
     """生成使用配置域名的绝对重置链接。"""
     path = url_for('auth.reset_password', token=raw_token)
-    base_url = (current_app.config.get('APP_BASE_URL') or '').strip().rstrip('/')
+    base_url = normalize_public_base_url(
+        current_app.config.get('APP_BASE_URL'),
+        require_https=current_app.config.get('CODESENSE_CONFIG_NAME') == 'production',
+    )
     if base_url:
         return f'{base_url}{path}'
     return url_for('auth.reset_password', token=raw_token, _external=True)

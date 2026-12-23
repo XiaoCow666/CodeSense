@@ -500,7 +500,7 @@ def test_four_effective_questions_complete_the_question_path():
     assert summary["questions_complete"] is True
 
 
-def test_active_conversation_resets_after_a_gap_over_three_minutes():
+def test_active_conversation_keeps_earned_time_after_a_gap_over_three_minutes():
     started = datetime(2026, 11, 22, 8, 0, 0)
     messages = [
         ("我先从输入和初始值开始分析这段程序。", 0),
@@ -518,9 +518,30 @@ def test_active_conversation_resets_after_a_gap_over_three_minutes():
 
     summary = summarize_stage3_engagement(events)
 
-    assert summary["active_message_count"] == 2
-    assert summary["active_seconds"] == 0
+    assert summary["active_message_count"] == 5
+    assert summary["active_seconds"] == 360
     assert summary["active_conversation_complete"] is False
+
+
+def test_invalid_message_does_not_clear_existing_active_progress():
+    started = datetime(2026, 11, 22, 8, 0, 0)
+    first_message = "我先说明输入值与初始变量之间的关系。"
+    second_message = "接着检查循环边界是否会多执行一次。"
+    valid_first = assess_stage3_message(first_message)
+    invalid = assess_stage3_message("好的")
+    valid_second = assess_stage3_message(
+        second_message,
+        previous_messages=[first_message, "好的"],
+    )
+    summary = summarize_stage3_engagement([
+        _event(1, first_message, started, valid_first),
+        _event(2, "好的", started + timedelta(minutes=1), invalid),
+        _event(3, second_message, started + timedelta(minutes=2), valid_second),
+    ])
+
+    assert summary["effective_message_count"] == 2
+    assert summary["active_message_count"] == 2
+    assert summary["active_seconds"] == 120
 
 
 def test_active_conversation_completes_after_ten_minutes_without_long_gap():

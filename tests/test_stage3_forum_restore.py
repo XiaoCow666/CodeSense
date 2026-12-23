@@ -237,28 +237,41 @@ def test_start_session_restores_public_forum_state_and_safe_coverage_summary(sta
         assert forbidden not in body
 
 
-def test_start_session_seeds_one_task_specific_teacher_prompt_for_empty_stage3_session(stage3_restore_context):
+def test_start_session_seeds_teacher_help_and_xiaoming_assignment_openings(stage3_restore_context):
     app, client, session_id, assignment_id = stage3_restore_context
 
     response = client.post("/thinking/api/start_session", json={"assignment_id": assignment_id})
 
     assert response.status_code == 200
     assert response.json["resumed"] is True
-    assert len(response.json["forum_history"]) == 1
-    prompt = response.json["forum_history"][0]
-    assert prompt["source_role"] == "teacher_agent"
-    assert prompt["target_role"] == "user"
-    assert prompt["message_kind"] == "agent_message"
-    assert prompt["visibility"] == "public"
-    assert prompt["request_id"] == f"stage3-initial:{session_id}"
-    assert "循环练习" in prompt["content"]
-    assert "循环边界" in prompt["content"]
+    assert len(response.json["forum_history"]) == 2
+    teacher_prompt, student_prompt = response.json["forum_history"]
+    assert teacher_prompt["source_role"] == "teacher_agent"
+    assert teacher_prompt["target_role"] == "user"
+    assert teacher_prompt["message_kind"] == "agent_message"
+    assert teacher_prompt["visibility"] == "public"
+    assert teacher_prompt["request_id"] == f"stage3-initial:{session_id}:teacher_agent"
+    assert "student-1" in teacher_prompt["content"]
+    assert "循环练习" in teacher_prompt["content"]
+    assert student_prompt["source_role"] == "student_agent"
+    assert student_prompt["target_role"] == "user"
+    assert student_prompt["message_kind"] == "student_probe"
+    assert student_prompt["visibility"] == "public"
+    assert student_prompt["request_id"] == f"stage3-initial:{session_id}:student_agent"
+    assert "student-1" in student_prompt["content"]
+    assert "循环练习" in student_prompt["content"]
+    assert student_prompt["content"].count("？") == 1
+    assert "我还不太会" not in student_prompt["content"]
+    assert response.json["forum_openings"] == {
+        "teacher": teacher_prompt["content"],
+        "student": student_prompt["content"],
+    }
 
     second_response = client.post(
         "/thinking/api/start_session",
         json={"assignment_id": assignment_id},
     )
-    assert len(second_response.json["forum_history"]) == 1
+    assert len(second_response.json["forum_history"]) == 2
 
     with app.app_context():
         initial_logs = ThinkingStageLog.query.filter_by(
@@ -266,7 +279,38 @@ def test_start_session_seeds_one_task_specific_teacher_prompt_for_empty_stage3_s
             stage=3,
             event_type="agent_message",
         ).all()
-        assert len(initial_logs) == 1
+        assert len(initial_logs) == 2
+
+
+def test_start_session_migrates_legacy_system_teacher_opening_without_touching_user_turns(stage3_restore_context):
+    app, client, session_id, assignment_id = stage3_restore_context
+    with app.app_context():
+        db.session.add(ThinkingStageLog(
+            session_id=session_id,
+            stage=3,
+            event_type="agent_message",
+            role="teacher_agent",
+            content="请先说说你对题目的理解，老师会继续追问。",
+            metadata_json=json.dumps({
+                "request_id": f"stage3-initial:{session_id}",
+                "source_role": "teacher_agent",
+                "target_role": "user",
+                "message_kind": "agent_message",
+                "visibility": "public",
+                "initial_prompt": True,
+            }, ensure_ascii=False),
+        ))
+        db.session.commit()
+
+    response = client.post("/thinking/api/start_session", json={"assignment_id": assignment_id})
+
+    assert response.status_code == 200
+    history = response.json["forum_history"]
+    assert [item["source_role"] for item in history] == ["teacher_agent", "student_agent"]
+    assert "student-1" in history[0]["content"]
+    assert "循环练习" in history[0]["content"]
+    assert "student-1" in history[1]["content"]
+    assert history[1]["content"].count("？") == 1
 
 
 def test_start_session_safely_maps_production_and_malformed_coverage_fields(stage3_restore_context):
@@ -370,7 +414,7 @@ def test_start_session_defaults_old_stage3_sessions_without_coverage(stage3_rest
     assert response.status_code == 200
     assert response.json["resumed"] is True
     assert response.json["forum_state"] == {
-        "target_role": "auto",
+        "target_role": "student_agent",
         "reply_to_event_id": None,
         "coverage_summary": {
             "coverage_score": 0.0,

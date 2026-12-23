@@ -139,22 +139,23 @@ def session_elapsed_seconds(session, *, now=None):
 def _stage_progress(session, lifecycle_status):
     current_stage = _safe_non_negative_int(getattr(session, "current_stage", 1))
     current_stage = min(3, max(1, current_stage or 1))
+    learning_path = str(getattr(session, "learning_path", "") or "").strip()
+    adaptive_path = learning_path == "reference_32"
+    direct_code_path = learning_path == "custom_32"
     stage1_done = bool(
         getattr(session, "stage1_description", None)
         or getattr(session, "stage1_score", None) is not None
-        or current_stage >= 2
+        or (not adaptive_path and current_stage >= 2)
     )
-    stage2_done = bool(getattr(session, "stage2_completed", False) or current_stage >= 3)
+    stage2_done = bool(getattr(session, "stage2_completed", False))
     stage3_done = bool(getattr(session, "stage3_completed", False) or lifecycle_status == "completed")
     completed = [stage1_done, stage2_done, stage3_done]
     if lifecycle_status == "completed":
         progress_percent = 100
-    elif stage2_done:
-        progress_percent = 67
-    elif stage1_done:
-        progress_percent = 33
+    elif direct_code_path:
+        progress_percent = 100 if stage2_done else 0
     else:
-        progress_percent = 0
+        progress_percent = round(sum(completed) / 3 * 100)
 
     labels = {
         1: "阶段一：描述思路",
@@ -166,6 +167,12 @@ def _stage_progress(session, lifecycle_status):
         2: "完成代码块拼装与校验",
         3: "完成讲解、编写并修复代码",
     }
+    if adaptive_path:
+        next_actions[2] = "根据已验证思路完成程序构建与校验"
+        next_actions[3] = "通过问答验证所选思路能否编程实现"
+    if direct_code_path:
+        labels[2] = "代码提交"
+        next_actions[2] = "在代码编辑器中提交完整程序，评分达到 60 分即可完成"
     if lifecycle_status == "completed":
         next_action = "查看本次学习记录"
     elif lifecycle_status == "abandoned":
@@ -174,7 +181,9 @@ def _stage_progress(session, lifecycle_status):
         next_action = next_actions[current_stage]
 
     stage_rows = []
-    for number, label in labels.items():
+    visible_stages = (2,) if direct_code_path else tuple(labels)
+    for number in visible_stages:
+        label = labels[number]
         stage_rows.append({
             "stage": number,
             "label": label,
@@ -188,6 +197,8 @@ def _stage_progress(session, lifecycle_status):
         "progress_percent": progress_percent,
         "next_action": next_action,
         "stages": stage_rows,
+        "learning_path": learning_path or "undecided",
+        "stage_order": [3, 2] if adaptive_path else [2] if direct_code_path else [1, 2, 3],
     }
 
 

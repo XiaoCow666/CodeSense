@@ -4,8 +4,9 @@
 import hmac
 import os
 from functools import wraps
-from flask import flash, redirect, url_for, request
+from flask import flash, g, redirect, url_for, request
 from flask_login import current_user, login_required as flask_login_required
+from sqlalchemy import inspect as sqlalchemy_inspect
 from werkzeug.security import generate_password_hash, check_password_hash
 
 
@@ -24,6 +25,40 @@ def verify_password(password_hash, password):
 login_required = flask_login_required
 
 
+def _authorization_user():
+    """Return an attached principal for authorization checks.
+
+    A long-lived streaming response can finish a database transaction while a
+    second request from the same browser is already being dispatched.  In
+    that narrow overlap Flask-Login may still expose the previous, detached
+    ORM instance.  Reload it before reading role fields so authorization never
+    relies on stale or unusable state.
+    """
+
+    user = current_user._get_current_object()
+    if not getattr(user, 'is_authenticated', False):
+        return None
+    try:
+        state = sqlalchemy_inspect(user)
+        detached = state.detached
+    except Exception:
+        # Non-ORM principals keep their own bounded authentication contract.
+        return user
+    if not detached:
+        return user
+
+    from models import User, db
+
+    identity = state.identity[0] if state.identity else None
+    if identity is None:
+        return None
+    fresh = db.session.get(User, identity)
+    if fresh is None:
+        return None
+    g._login_user = fresh
+    return fresh
+
+
 def redirect_if_logged_in(f):
     """如果用户已登录，则重定向到主页的装饰器"""
     @wraps(f)
@@ -40,13 +75,14 @@ def admin_required(f):
     """检查用户是否是管理员的装饰器"""
     @wraps(f)
     def decorated_function(*args, **kwargs):
+        user = _authorization_user()
         # 首先确保用户已登录
-        if not current_user.is_authenticated:
+        if user is None:
             flash('请先登录')
             return redirect(url_for('auth.login'))
         
         # 检查是否是管理员
-        if not current_user.is_admin:
+        if not user.is_admin:
             flash('需要管理员权限')
             return redirect(url_for('main.home'))
         return f(*args, **kwargs)
@@ -83,11 +119,12 @@ def admin_or_teacher_required(f):
     """检查用户是否是管理员或教师的装饰器"""
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if not current_user.is_authenticated:
+        user = _authorization_user()
+        if user is None:
             flash('请先登录', 'warning')
             return redirect(url_for('auth.login', next=request.url))
         
-        if not (current_user.is_admin or current_user.is_teacher):
+        if not (user.is_admin or user.is_teacher):
             flash('您没有权限访问此页面', 'danger')
             return redirect(url_for('main.home'))
         return f(*args, **kwargs)
@@ -97,12 +134,13 @@ def teacher_required(f):
     """检查用户是否是教师的装饰器 (管理员默认拥有此权限)"""
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if not current_user.is_authenticated:
+        user = _authorization_user()
+        if user is None:
             flash('请先登录', 'warning')
             return redirect(url_for('auth.login', next=request.url))
         
         # 允许教师和管理员访问
-        if not (current_user.is_teacher or current_user.is_admin):
+        if not (user.is_teacher or user.is_admin):
             flash('您没有权限访问此页面，需要教师身份', 'danger')
             return redirect(url_for('main.home'))
         return f(*args, **kwargs)
@@ -113,11 +151,12 @@ def student_required(f):
     """Restrict student-learning endpoints to real student accounts."""
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if not current_user.is_authenticated:
+        user = _authorization_user()
+        if user is None:
             flash('请先登录', 'warning')
             return redirect(url_for('auth.login', next=request.url))
 
-        if getattr(current_user, 'usertype', None) != '学生':
+        if getattr(user, 'usertype', None) != '学生':
             flash('该功能仅对学生账号开放', 'danger')
             return redirect(url_for('main.home'))
         return f(*args, **kwargs)

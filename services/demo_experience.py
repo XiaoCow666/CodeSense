@@ -33,6 +33,40 @@ DEMO_STUDENT_USERNAME = 'student_demo_good'
 DEMO_STUDENT_PASSWORD = '123456'
 DEMO_CLASS_NAME = '软件工程24-演示班'
 DEMO_ASSIGNMENT_TITLE = '演示作业一：循环与斐波那契数列'
+DEMO_FIBONACCI_DESCRIPTION = '''## 题目要求
+
+给定一个非负整数 `N`，使用循环输出斐波那契数列的前 `N` 项。数列定义如下：
+
+- `F(0) = 0`
+- `F(1) = 1`
+- 当 `i ≥ 2` 时，`F(i) = F(i - 1) + F(i - 2)`
+
+### 输入格式
+
+输入一行，包含一个整数 `N`，满足 `0 ≤ N ≤ 93`。
+
+### 输出格式
+
+- 当 `N = 0` 时，不输出任何数字。
+- 当 `N > 0` 时，在一行中按顺序输出 `F(0)` 到 `F(N - 1)`，相邻数字之间用一个空格分隔。
+
+### 样例
+
+输入：
+
+```text
+5
+```
+
+输出：
+
+```text
+0 1 1 2 3
+```
+
+### 编程要求
+
+使用循环完成计算，并在代码注释中说明 `N = 0`、`N = 1` 时的边界处理以及所采用方法的空间复杂度。'''
 DEMO_SECOND_ASSIGNMENT_TITLE = '演示作业二：二叉树遍历与归并算法'
 
 
@@ -662,7 +696,7 @@ def ensure_demo_experience():
 
     guided_assignment = _ensure_assignment(
         DEMO_ASSIGNMENT_TITLE,
-        '使用循环计算斐波那契数列的前 N 项，并说明边界条件与空间复杂度。',
+        DEMO_FIBONACCI_DESCRIPTION,
         2,
         demo_class,
     )
@@ -826,7 +860,7 @@ DEMO_ASSIGNMENT_SPECS = (
     {
         'key': 'guided_fibonacci',
         'title': DEMO_ASSIGNMENT_TITLE,
-        'description': '使用循环计算斐波那契数列的前 N 项，并说明边界条件与空间复杂度。',
+        'description': DEMO_FIBONACCI_DESCRIPTION,
         'difficulty': 2,
         'knowledge': [('basic_syntax', 0.8, 1.5), ('array', 0.7, 1.8), ('recursion', 0.5, 2.0)],
         'cases': [('5', '0 1 1 2 3', True), ('8', '0 1 1 2 3 5 8 13', False), ('0', '', True)],
