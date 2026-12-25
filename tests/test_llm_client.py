@@ -365,3 +365,53 @@ def test_safe_zhipu_post_retries_error_code_1305(monkeypatch):
     assert response.status_code == 200
     assert len(session.calls) == 2
     assert session.calls[0][1]["json"]["model"] == "glm-4.5-flash"
+
+
+def test_chat_time_budget_is_shared_and_restored(monkeypatch):
+    provider = FakeProviderClient(["first", "after"])
+    client = make_client({LLMProvider.ZHIPU: provider})
+    now = [10.0]
+    monkeypatch.setattr(llm_module.time, "monotonic", lambda: now[0])
+    with llm_module.chat_time_budget(5):
+        now[0] += 2
+        assert client.chat([{"role": "user", "content": "one"}]) == "first"
+        assert provider.completions.calls[0]["timeout"] == 3
+        now[0] += 4
+        assert client.chat([{"role": "user", "content": "two"}]) is None
+    assert client.chat([{"role": "user", "content": "three"}]) == "after"
+    assert len(provider.completions.calls) == 2
+    assert "timeout" not in provider.completions.calls[1]
+
+
+def test_truncated_grading_response_is_retried_and_never_cached(monkeypatch):
+    fake = FakeProviderClient(['{"equivalent": true}', '{"equivalent": false}'])
+    client = make_client({LLMProvider.OPENAI: fake})
+    original = fake.completions.create
+
+    def create(**kwargs):
+        response = original(**kwargs)
+        response.choices[0].finish_reason = "length" if len(fake.completions.calls) == 1 else "stop"
+        return response
+
+    monkeypatch.setattr(fake.completions, "create", create)
+    monkeypatch.setattr(llm_module.time, "sleep", lambda seconds: None)
+    messages = [{"role": "user", "content": "检查循环条件"}]
+    assert client.chat(messages, request_kind="stage2") == '{"equivalent": false}'
+    assert client.chat(messages, request_kind="stage2") == '{"equivalent": false}'
+    assert len(fake.completions.calls) == 2
+
+
+def test_deepseek_guided_requests_reserve_budget_for_structured_output():
+    fake = FakeProviderClient(["ok"] * 5)
+    fake.base_url = "https://api.deepseek.com/v1"
+    client = make_client({LLMProvider.OPENAI: fake})
+    client._provider_states[LLMProvider.OPENAI].model = "deepseek-flash"
+    for kind, minimum in (("batch", 4096), ("stage1", 1024), ("stage2", 512), ("stage3", 2048)):
+        assert client.chat([{"role": "user", "content": kind}], request_kind=kind, max_tokens=200) == "ok"
+        call = fake.completions.calls[-1]
+        assert call["extra_body"] == {"thinking": {"type": "disabled"}}
+        assert call["max_tokens"] == minimum
+    fake.base_url = "https://api.openai.com/v1"
+    client.chat([{"role": "user", "content": "other"}], request_kind="stage2", max_tokens=200)
+    assert "extra_body" not in fake.completions.calls[-1]
+    assert fake.completions.calls[-1]["max_tokens"] == 200

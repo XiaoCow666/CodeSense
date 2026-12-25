@@ -94,6 +94,8 @@ class SqlAlchemyEventStore:
             db_session = db_session or db.session
         self.model_cls = model_cls
         self.db_session = db_session
+        self.defer_after_claim = False
+        self._deferred = False
 
     def list_events(self, session_id: int, stage: int = 3) -> List[EventRecord]:
         logs = self.model_cls.query.filter_by(
@@ -116,7 +118,17 @@ class SqlAlchemyEventStore:
         ) for event in events]
         try:
             self.db_session.add_all(logs)
-            self.db_session.commit()
+            if self._deferred:
+                self.db_session.flush()
+            else:
+                self.db_session.commit()
+                # Keep the claim durable during evaluation, then commit the
+                # result and session state in the caller's transaction.
+                if self.defer_after_claim and any(
+                    event.event_type == "tool_call" and event.metadata.get("claim")
+                    for event in events
+                ):
+                    self._deferred = True
         except Exception:
             self.db_session.rollback()
             raise
@@ -182,6 +194,8 @@ class MemoryStore:
                     record,
                     snapshot.state.learning_evidence,
                 )
+            elif record.event_type == "stage_pass" and record.metadata.get("validated") is True:
+                snapshot.state.status = "complete"
             elif record.event_type in {"agent_user_message", "chat"}:
                 message = _message(record)
                 snapshot.student_messages.append(message)

@@ -322,8 +322,8 @@ class AsyncTaskManager:
     def _handle_generate_preset(self, task):
         """处理生成引导式学习预设任务"""
         from models import db, Assignment, AssignmentThinkingPreset
+        from services.thinking_preset import apply_generated_preset, generation_failed, student_status
         from utils.thinking_ai import generate_preset
-        import json
         
         data = task['data']
         assignment_id = data['assignment_id']
@@ -344,7 +344,7 @@ class AsyncTaskManager:
                     return
                     
                 preset = AssignmentThinkingPreset.query.filter_by(assignment_id=assignment_id).first()
-                if preset and preset.status == 'ready':
+                if student_status(preset) == 'ready':
                     if self.logger:
                         self.logger.info(f"作业 {assignment_id} 的预设已就绪，跳过后台生成")
                     return
@@ -360,15 +360,7 @@ class AsyncTaskManager:
                     assignment.description or ''
                 )
                 
-                preset.reference_code = result.get('reference_code', '')
-                preset.key_steps = json.dumps(result.get('key_steps', []), ensure_ascii=False)
-                preset.code_blocks = json.dumps(result.get('code_blocks', []), ensure_ascii=False)
-                preset.noise_blocks = json.dumps(result.get('noise_blocks', []), ensure_ascii=False)
-                preset.quiz_steps = json.dumps(result.get('quiz_steps', []), ensure_ascii=False)
-                preset.difficulty_config = json.dumps(result.get('difficulty_config', {}), ensure_ascii=False)
-                preset.algorithm_summary = result.get('algorithm_summary', '')
-                preset.status = 'ready'
-                preset.error_message = None
+                apply_generated_preset(preset, result)
                 
                 db.session.commit()
                 
@@ -378,10 +370,10 @@ class AsyncTaskManager:
             except Exception as e:
                 if self.logger:
                     self.logger.error(f"处理作业 {assignment_id} 的预设生成失败: {e}")
+                db.session.rollback()
                 preset = AssignmentThinkingPreset.query.filter_by(assignment_id=assignment_id).first()
                 if preset:
-                    preset.status = 'failed'
-                    preset.error_message = str(e)
+                    generation_failed(preset)
                     db.session.commit()
                 raise
 
@@ -420,10 +412,10 @@ class AsyncTaskManager:
                 if self.app:
                     with self.app.app_context():
                         from models import db, AssignmentThinkingPreset
+                        from services.thinking_preset import generation_failed
                         preset = AssignmentThinkingPreset.query.filter_by(assignment_id=assignment_id).first()
                         if preset:
-                            preset.status = 'failed'
-                            preset.error_message = "多次尝试生成失败"
+                            generation_failed(preset)
                             db.session.commit()
                 else:
                     if self.logger:

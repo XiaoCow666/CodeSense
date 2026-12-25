@@ -166,6 +166,7 @@ class FeynmanCallbacks:
     fix_evaluator: Optional[FixEvaluator] = None
     persist_session: Optional[Callable[[Any], None]] = None
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc).replace(tzinfo=None)
+    before_fix_commit: Optional[Callable[[], None]] = None
 
     def memory_store(self) -> MemoryStore:
         if self.event_store is None:
@@ -1384,6 +1385,8 @@ class DualFeynmanRuntime:
             state=result.state,
             public_content={"correct": content["correct"], "feedback": str(content.get("feedback", ""))},
         )
+        if self.callbacks.before_fix_commit:
+            self.callbacks.before_fix_commit()
         if content["correct"]:
             self._complete_session(str(content.get("feedback", "")), request_id, source="validated_evaluation")
         return evaluation

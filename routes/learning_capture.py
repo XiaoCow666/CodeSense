@@ -89,7 +89,7 @@ def update_interval():
     stage = data.get("stage")
     event = data.get("event")
     if stage in GUIDED_STAGES.values() and event != "end":
-        session = ThinkingSession.query.filter_by(attempt_id=attempt.id).first()
+        session = ThinkingSession.query.filter_by(attempt_id=attempt.id).populate_existing().with_for_update().first()
         if session is None or session.status != "in_progress" or GUIDED_STAGES.get(session.current_stage) != stage:
             return jsonify(success=True, active=False)
     active = record_interval(

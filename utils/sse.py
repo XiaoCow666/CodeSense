@@ -59,20 +59,28 @@ def stream_text_chunks(text: str, *, max_chars: int = 160) -> Iterable[str]:
 def sse_response(events: Iterable[str], *, on_unstarted_close: Optional[Callable[[], None]] = None) -> Response:
     """Create a cache-safe Flask response for an SSE event iterable."""
 
+    from services.demo_database import activate_live_demo_run, current_demo_run_id, is_active_demo_run
+
+    demo_run_id = current_demo_run_id()
     started_or_closed = False
 
     def track_start(source):
         nonlocal started_or_closed
         started_or_closed = True
+        # Flask can tear down the view's scoped session before iteration.
+        # Never fall back to the default database for a demo stream.
+        if demo_run_id and not is_active_demo_run(demo_run_id) and not activate_live_demo_run(demo_run_id):
+            yield sse_event({'type': 'error', 'error_code': 'DEMO_EXPIRED',
+                             'message': '演示已结束，请重新进入。'})
+            return
         yield from source
 
     response = Response(
-        stream_with_context(track_start(events) if on_unstarted_close is not None else events),
+        stream_with_context(track_start(events) if demo_run_id or on_unstarted_close is not None else events),
         mimetype="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
-            "Connection": "keep-alive",
         },
     )
     if on_unstarted_close is not None:

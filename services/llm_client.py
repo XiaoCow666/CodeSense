@@ -4,6 +4,8 @@
 还负责有限重试、并发上限、熔断冷却、缓存以及 provider 故障切换。
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
@@ -15,11 +17,32 @@ import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from services.api_keys import api_keys
 
 
 logger = logging.getLogger(__name__)
+
+
+_chat_deadline = ContextVar("chat_deadline", default=None)
+
+
+@contextmanager
+def chat_time_budget(seconds):
+    """Share a deadline across the requests and retries of a guided operation."""
+    deadline = time.monotonic() + seconds
+    parent = _chat_deadline.get()
+    token = _chat_deadline.set(min(parent, deadline) if parent is not None else deadline)
+    try:
+        yield
+    finally:
+        _chat_deadline.reset(token)
+
+
+def _bounded_wait(seconds):
+    deadline = _chat_deadline.get()
+    return seconds if deadline is None else max(0, min(seconds, deadline - time.monotonic()))
 
 
 class LLMProvider(Enum):
@@ -489,6 +512,10 @@ def _message_content(response: Any) -> str:
     if not choices:
         return ""
     first = choices[0]
+    reason = first.get("finish_reason") if isinstance(first, dict) else getattr(first, "finish_reason", None)
+    if reason in ("length", "content_filter"):
+        # Incomplete structured results must not be cached or used as a grade.
+        return ""
     message = first.get("message") if isinstance(first, dict) else getattr(first, "message", None)
     content = message.get("content") if isinstance(message, dict) else getattr(message, "content", None)
     if isinstance(content, str):
@@ -1167,8 +1194,10 @@ class SharedLLMClient:
         attempts = self._retry_attempts_for(request_kind)
         queue_timeout = self._queue_timeout_for(request_kind)
         for attempt in range(attempts):
+            if _bounded_wait(1) <= 0:
+                return None
             acquire_started = time.perf_counter()
-            acquired = self._request_semaphore.acquire(timeout=queue_timeout)
+            acquired = self._request_semaphore.acquire(timeout=_bounded_wait(queue_timeout))
             queue_wait_seconds = time.perf_counter() - acquire_started
             if not acquired:
                 last_error = TimeoutError("AI_REQUEST_QUEUE_TIMEOUT")
@@ -1183,6 +1212,7 @@ class SharedLLMClient:
                         temperature=temperature,
                         max_tokens=max_tokens,
                         model=model,
+                        request_kind=request_kind,
                     )
                     self._record_success(state)
                     return content
@@ -1212,11 +1242,11 @@ class SharedLLMClient:
                     attempt + 1,
                     attempts,
                 )
-                time.sleep(delay)
+                time.sleep(_bounded_wait(delay))
         self._record_failure(state, last_error)
         return None
 
-    def _chat_once(self, state, messages, *, temperature, max_tokens, model=None):
+    def _chat_once(self, state, messages, *, temperature, max_tokens, model=None, request_kind="interactive"):
         response = self._create_completion(
             state,
             messages,
@@ -1224,6 +1254,7 @@ class SharedLLMClient:
             max_tokens=max_tokens,
             stream=False,
             model=model,
+            request_kind=request_kind,
         )
         content = _message_content(response)
         if not content:
@@ -1253,7 +1284,8 @@ class SharedLLMClient:
             return requested_model
         return None
 
-    def _create_completion(self, state, messages, *, temperature, max_tokens, stream, model=None):
+    def _create_completion(self, state, messages, *, temperature, max_tokens, stream, model=None,
+                           request_kind="interactive"):
         kwargs: Dict[str, Any] = {
             "model": model or state.model,
             "messages": messages,
@@ -1262,8 +1294,21 @@ class SharedLLMClient:
         }
         if stream:
             kwargs["stream"] = True
+        elif _chat_deadline.get() is not None:
+            remaining = _bounded_wait(getattr(self, "_provider_timeout", 30.0))
+            if not remaining:
+                raise TimeoutError("AI_CHAT_DEADLINE")
+            kwargs["timeout"] = remaining
         if state.provider is LLMProvider.ZHIPU:
             kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+        elif not stream and state.provider is LLMProvider.OPENAI:
+            endpoint = urlsplit(str(getattr(state.client, "base_url", "")))
+            if endpoint.hostname == "api.deepseek.com" and kwargs["model"].startswith("deepseek-"):
+                # Structured teaching responses need their budget for the JSON result.
+                budgets = {"batch": 4096, "stage1": 1024, "stage2": 512, "stage3": 2048}
+                if request_kind in budgets:
+                    kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+                    kwargs["max_tokens"] = max(max_tokens, budgets[request_kind])
         return state.client.chat.completions.create(**kwargs)
 
     def _candidate_states(self, preferred_provider=None) -> List[_ProviderState]:

@@ -210,3 +210,84 @@ def test_stage2_verify_keeps_sse_contract(stage2_context):
     assert events[0]["type"] == "start"
     assert events[-1]["type"] == "done"
     assert events[-1]["passed"] is True
+
+
+def test_choice_and_literal_spacing_offline(stage2_context, monkeypatch):
+    from utils import thinking_ai
+    app, client, sid = stage2_context
+    monkeypatch.setattr(thinking_ai, "check_quiz_equivalence", lambda **kw: pytest.fail("无需调用模型"))
+    with app.app_context():
+        p = AssignmentThinkingPreset.query.one()
+        p.reference_code = '#include <iostream>\nusing namespace std;\nint main() { int n=3; cout << "A  B"; return 0; }'
+        p.quiz_steps = json.dumps([
+            dict(step_id=1, type="choice", question="选择上界", options=["3", "4"], correct_answer="3"),
+            dict(step_id=2, type="fill", question="输出", correct_answer='cout << "A  B";'),
+        ])
+        db.session.commit()
+    def submit(answers, **kw):
+        return client.post("/thinking/api/stage2/verify", json=dict(session_id=sid, quiz_answers=answers, **kw))
+    assert submit({"1": "3"}).status_code == 400
+    assert submit({"1": "9", "2": "abc"}).status_code == 400
+    assert submit({"1": "4", "2": 'cout<<"A B";'}).json["wrong_steps"] == ["1", "2"]
+    right = {"1": "3", "2": 'cout<<"A  B";'}
+    assert submit(right, quiz_version="old").status_code == 409
+    assert submit(right).json["passed"]
+
+
+def test_hint_uses_current_question_and_draft_without_answer_key(stage2_context, monkeypatch):
+    _, client, sid = stage2_context
+    def hint(description, answers, questions, title, count):
+        assert answers == ["1"]
+        assert questions[0]["question"] == "填写返回值"
+        assert "correct_answer" not in questions[0]
+        return "检查返回值"
+    monkeypatch.setattr(thinking_routes, "generate_stage2_hint", hint)
+    assert client.post("/thinking/api/stage2/hint", json={
+        "session_id": sid, "quiz_answers": {"1": "draft"}
+    }).json["hint"] == "检查返回值"
+
+
+@pytest.mark.parametrize("action", ["hint", "verify"])
+def test_changed_preset_during_evaluation_is_not_recorded(stage2_context, monkeypatch, action):
+    app, client, sid = stage2_context
+
+    def change_preset(*args, **kwargs):
+        preset = AssignmentThinkingPreset.query.one()
+        steps = preset.get_quiz_steps()
+        steps[0]["question"] = "新的返回值说明"
+        preset.quiz_steps = json.dumps(steps)
+        db.session.commit()
+        return "提示" if action == "hint" else {"equivalent": True}
+
+    monkeypatch.setattr(thinking_routes, "generate_stage2_hint", change_preset)
+    monkeypatch.setattr("utils.thinking_ai.check_quiz_equivalence", change_preset)
+    response = client.post("/thinking/api/stage2/" + action, json={
+        "session_id": sid, "quiz_answers": {"1": "1"},
+    })
+    assert response.json["error_code"] == "QUIZ_CHANGED"
+    with app.app_context():
+        session = db.session.get(ThinkingSession, sid)
+        assert not session.stage2_completed and session.stage2_hint_count == 0
+        assert session.stage2_block_order is None and not session.logs.filter_by(stage=2).count()
+
+
+@pytest.mark.parametrize("response", ["", '{"equivalent":', '{"reason":"缺字段"}', TimeoutError()])
+def test_unavailable_grading_keeps_draft_without_counting_error(stage2_context, monkeypatch, response):
+    app, client, sid = stage2_context
+    from services.llm_client import SharedLLMClient
+
+    def chat(*args, **kwargs):
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr(SharedLLMClient, "is_available", lambda self: True)
+    monkeypatch.setattr(SharedLLMClient, "chat", chat)
+    result = client.post("/thinking/api/stage2/verify", json={
+        "session_id": sid, "quiz_answers": {"1": "1"},
+    }).json
+    assert not result["success"]
+    with app.app_context():
+        session = db.session.get(ThinkingSession, sid)
+        assert not session.stage2_completed and json.loads(session.stage2_block_order) == {"1": "1"}
+        assert [event.event_type for event in session.logs.filter_by(stage=2)] == ["verification_unavailable"]

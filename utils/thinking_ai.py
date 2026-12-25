@@ -3,11 +3,14 @@
 负责AI预设生成、阶段评判、引导提示、双Agent对话及代码物理过滤
 """
 import json
+import math
 import re
 import traceback
 from typing import List, Dict, Optional, Tuple
 
-from services.llm_client import SharedLLMClient
+from services.llm_client import SharedLLMClient, chat_time_budget
+from services.thinking_preset import checkpoints, quiz_items
+from utils.guided_cpp import code_spans, comparison_key
 
 
 # ============================================================
@@ -136,6 +139,7 @@ ANTI_CODE_SYSTEM_PROMPT = """
 # AI预设生成
 # ============================================================
 
+@chat_time_budget(90)
 def generate_preset(assignment_title: str, assignment_description: str) -> Dict:
     """
     为作业生成三阶段预设数据（标准答案由AI自动生成）
@@ -227,7 +231,10 @@ def generate_preset(assignment_title: str, assignment_description: str) -> Dict:
     
     summary_data = _parse_json_object(summary_response or '{}')
     result['algorithm_summary'] = summary_data.get('algorithm_summary', '算法流程：分析题目要求，读取输入，处理逻辑并输出结果。').strip()
-    guided_questions = summary_data.get('guided_questions', [])
+    guided_questions = checkpoints(summary_data.get('guided_questions'))
+    result['key_steps'] = checkpoints(summary_data.get('key_steps')) or guided_questions
+    if not result['key_steps']:
+        raise ValueError("未生成关键知识点")
 
     # Step 2: 生成逐步选择/填空题（阶段二核心数据）
     quiz_steps_prompt = f"""你是一位编程教育专家。请根据以下 C++ 编程题的标准答案代码，将程序中的核心语句拆解为**逐步选择题或填空题**。
@@ -283,7 +290,7 @@ int main() {{
 ```
 
 期望输出：
-[{{{{
+[{{
     "step_id": 1,
     "type": "fill_blank",
     "question": "在swap函数中，声明一个临时变量来保存a的值",
@@ -295,11 +302,11 @@ int main() {{
     "code_line": "int temp = a;",
     "indent": 0,
     "part_name": "函数 swap()",
-    "part_header": "void swap(int &a, int &b) {{{{",
-    "part_footer": "}}}}",
+    "part_header": "void swap(int &a, int &b) {{",
+    "part_footer": "}}",
     "explanation": "交换变量需要先用临时变量保存其中一个值"
-}}}},
-{{{{
+}},
+{{
     "step_id": 2,
     "type": "choice",
     "question": "将b的值赋给a，正确的语句是？",
@@ -311,10 +318,10 @@ int main() {{
     "code_line": "a = b;",
     "indent": 0,
     "part_name": "函数 swap()",
-    "part_header": "void swap(int &a, int &b) {{{{",
-    "part_footer": "}}}}",
+    "part_header": "void swap(int &a, int &b) {{",
+    "part_footer": "}}",
     "explanation": "此时temp已保存了a原来的值，所以应该把b赋给a"
-}}}}]
+}}]
 
 ## 题目信息
 标题：{assignment_title}
@@ -328,7 +335,7 @@ int main() {{
          {"role": "user", "content": quiz_steps_prompt}],
         temperature=0.3, max_tokens=3000, request_kind="batch"
     )
-    result['quiz_steps'] = _parse_json_array(quiz_response, default=[])
+    result['quiz_steps'] = quiz_items(_parse_json_array(quiz_response, default=[]), reference_code)
 
     # 从 quiz_steps 反向生成兼容的 code_blocks 和 noise_blocks 数据（向后兼容）
     code_blocks = []
@@ -396,7 +403,7 @@ _STAGE1_SIGNAL_ALIASES = {
     "input": ("输入", "读入", "读取", "接收", "获取", "cin", "scanf"),
     "process": (
         "处理", "计算", "循环", "遍历", "迭代", "判断", "比较", "递推",
-        "递归", "相加", "前两项", "下一项", "更新", "状态转移", "斐波那契",
+        "递归", "相加", "累加", "加起来", "挨个加", "一个个加", "前两项", "下一项", "更新", "状态转移", "斐波那契",
         "排序", "搜索",
     ),
     "output": ("输出", "打印", "显示", "返回", "结果"),
@@ -470,6 +477,22 @@ def _quick_stage1_evaluation(description: str, key_steps: List[str]) -> Optional
     if not answers:
         return None
 
+    # A disclaimer does not invalidate other clauses. Never count a concept
+    # mentioned only in "I don't understand X" as evidence of mastery.
+    uncertainty = r"不知道|不懂|不明白|不会做|不清楚|没思路|没有思路|还没想好|没有想好"
+    clauses = [part.strip() for answer in answers
+               for part in re.split(r"[，,。；;！？!?\n]|但是|不过|可是|但我", answer) if part.strip()]
+    evidence = [part for part in clauses if not re.search(uncertainty, part)]
+    no_evidence = "请用自己的话说明一个具体步骤，例如先处理什么、为什么这样做。"
+    if len(evidence) != len(clauses):
+        # Mixed clauses may still contain a substantive answer. Let the
+        # evaluator interpret them instead of assigning a blanket zero.
+        if not evidence and any(re.search(uncertainty, c) and re.search(r"[=<>]|\d|因为|所以|如果|累加|每次|遍历", c)
+               for c in clauses):
+            return None
+        if not evidence:
+            return 0.0, no_evidence
+        answers = evidence
     student_signals = _stage1_signals(" ".join(answers))
     if not student_signals:
         return None
@@ -489,9 +512,19 @@ def _quick_stage1_evaluation(description: str, key_steps: List[str]) -> Optional
         return None
 
     raw_score = round(sum(step_coverages) / len(step_coverages) * 100)
-    # 与原 AI 评判规则保持一致：初学者只要表达出一个核心方向，
-    # 简单题不因措辞不专业而被卡在及格线下。
-    score = float(max(50, min(100, raw_score)))
+    # A first attempt can describe one useful step. Do not demand an
+    # exhaustive solution or give credit merely for naming a concept.
+    explanation = " ".join(answers)
+    if not raw_score or re.fullmatch(r"(?:循环|边界|输入|输出|变量|数组|[，。 \s])+", explanation):
+        return None
+    if any("boundary" in _stage1_signals(step) for step in key_steps):
+        # Ask for semantic assessment of exclusions, upper bounds or offsets
+        # that a keyword match cannot safely interpret.
+        if re.search(r"不加|不需要|不包含|不包括|排除|上限|少加|漏掉|[<>]|[a-zA-Z]\s*[+-]\s*\d", explanation):
+            return None
+    if raw_score < 50 and max(step_coverages) < 0.5:
+        return None
+    score = float(max(50, raw_score))
     covered_labels = [
         label for name, label in _STAGE1_SIGNAL_LABELS.items() if name in student_signals
     ]
@@ -509,6 +542,22 @@ def _quick_stage1_evaluation(description: str, key_steps: List[str]) -> Optional
     return score, feedback
 
 
+def _explicit_sum_range_conflict(task: str, answers: List[str]) -> bool:
+    """Compare only explicit, inclusive summation ranges. Leave loop indices,
+    examples and transformed expressions to the semantic evaluator."""
+    ranges = re.findall(r"(?<![-\d.])([0-9]{1,10})\s*[到至]\s*([0-9]{1,10})\s*的?和", task)
+    if len(ranges) != 1:
+        return False
+    answer = " ".join(answers)
+    if re.search(r"不|如果|假如|例如|比如|错误|改为|而是|下标|索引|排除|跳过|[+\-*/<>=]", answer):
+        return False
+    stated = re.findall(r"从\s*([0-9]{1,10})\s*[到至]\s*([0-9]{1,10})(?![\d.])", answer)
+    if len(stated) != 1 or not re.search(r"每一?项都?相加|全部相加|逐项累加|都加起来", answer):
+        return False
+    # Descending iteration can cover the same values.
+    return sorted(map(int, ranges[0])) != sorted(map(int, stated[0]))
+
+
 def evaluate_description(description: str, key_steps: List[str], 
                         assignment_title: str) -> Tuple[float, str]:
     """
@@ -517,6 +566,9 @@ def evaluate_description(description: str, key_steps: List[str],
     Returns:
         (score: 0-100, feedback: str)
     """
+    boundary_only = len(key_steps or []) == 1 and "boundary" in _stage1_signals(key_steps[0])
+    if boundary_only and _explicit_sum_range_conflict(assignment_title, _stage1_answers(description)):
+        return 0.0, "请对照题目核对实际参与求和的第一项和最后一项，避免多加或漏加。"
     quick_result = _quick_stage1_evaluation(description, key_steps)
     if quick_result is not None:
         return quick_result
@@ -540,15 +592,22 @@ def evaluate_description(description: str, key_steps: List[str],
 1. 不要求学生的用词和关键步骤完全一致，只要大意相近、方向正确即可给分
 2. 学生用口语化、非专业的表达也应当视为有效（例如"把数存起来"等价于"使用数组存储"）
 3. 学生提到了某个步骤的部分内容，也应视为覆盖了该步骤（部分匹配也算匹配）
-4. 覆盖50%以上的关键步骤即算合格
-5. 对于只有2-3个关键步骤的简单题目，学生只要覆盖其中任意一个核心步骤或表述出基本框架，就应给予至少50分
-6. 评分时请显著偏高，倾向于给出50分以上的及格分数，以鼓励初学者
+4. 这是初学者的第一步，学生只要用自己的话说明一个相关可行的步骤，或说清基本思路，即可给至少50分。
+5. 所有问题已填写，按整体思路评分，不要求每题都答对、给出完整代码或使用专业术语，其他细节用一句提示引导后续补充。
+6. 仅有无关步骤、复述题目或表示不理解时不能通过。若未覆盖任何关键步骤，必须低于50分。
+7. 只根据学生实际解释的内容判断。表达不确定不应抵消已经正确说明的步骤。
+8. 核对题目要求与解释是否一致。若唯一思路明确漏掉题目要求的端点或越界，提示学生修改，给低于50分。没有提到具体数值不等于边界错误。不要把举例说明的错误写法当成学生主张的写法。
 
 请以JSON格式返回：
 {{"score": 整数(0-100), "matched_steps": ["被覆盖的步骤"], "missing_steps": ["未覆盖的步骤"], "feedback": "简短鼓励性评语（一句话）"}}"""
 
+    if boundary_only:
+        prompt += """
+此题单独考查边界。请先独立核对题目中的实际取值范围，再核对学生方案实际处理的范围，注意区分最后一个取值与退出条件。
+在上述JSON中补充 boundary_correct 布尔值。明确漏项或多算时填 false，并说明如何调整。范围正确填 true，未明确提及范围可填 null。"""
+
     response = client.chat(
-        [{"role": "system", "content": "你是一位鼓励型的编程教育评判员，评分时倾向于宽松，重点看学生是否理解了大方向。请以JSON格式返回评估结果。"},
+        [{"role": "system", "content": "你是一位鼓励型的编程教育评判员，依据学生实际解释的关键步骤评分。请以JSON格式返回评估结果。"},
          {"role": "user", "content": prompt}],
         temperature=0.3, max_tokens=800, request_kind="stage1"
     )
@@ -561,8 +620,13 @@ def evaluate_description(description: str, key_steps: List[str],
         raise RuntimeError("AI评估结果格式不符合预期，请稍后重试")
 
     try:
-        score = max(0, min(100, float(data.get('score', 50))))
+        score = float(data['score'])
         feedback = data.get('feedback')
+        if (isinstance(data['score'], bool) or not math.isfinite(score) or not 0 <= score <= 100
+                or not isinstance(feedback, str) or not feedback.strip()):
+            raise ValueError("无效分数或评语")
+        if boundary_only and data.get('boundary_correct') is False and score >= 50:
+            raise ValueError("评分与边界判定冲突")
         return score, feedback
     except Exception as e:
         raise RuntimeError(f"解析AI评估结果失败: {str(e)}")
@@ -641,13 +705,12 @@ def generate_stage2_hint(student_description: str, current_block_ids: List[str],
         fallback = "你已经获取了很多提示了。静下心来，回忆你之前描述的解题步骤，一步一步来。"
         return _single_text_stream(fallback) if _stream else fallback
 
-    # 判断学生当前完成了多少
     total = len(correct_blocks)
     placed = len(current_block_ids)
-    progress = f"已放置{placed}/{total}个代码块"
+    progress = f"已回答{placed}/{total}道题"
 
     prompt = f"""你是一位编程教育导师，正在帮助学生完成"积木编程"练习。
-学生需要将打乱的代码块按正确顺序拖拽排列。
+学生按步骤完成选择题和填空题。
 
 题目：{assignment_title}
 学生之前的解题思路描述："{student_description}"
@@ -1082,72 +1145,43 @@ def student_agent_write_code(assignment_title: str, key_steps: List[str],
 def _deterministic_buggy_attempt(reference_code: str) -> Dict:
     """Create one reproducible mutation when model generation is unavailable."""
     source = str(reference_code or '')
-    rules = [
-        (r'==', '!=', '比较运算符写反', '=='),
-        (r'<=', '<', '边界条件少包含一个端点', '<='),
-        (r'>=', '>', '边界条件少包含一个端点', '>='),
-        (r'\+\+', '--', '循环变量更新方向错误', '++'),
-        (r'--', '++', '循环变量更新方向错误', '--'),
-    ]
-    for pattern, replacement, description, correct_version in rules:
-        if re.search(pattern, source):
-            return {
-                'buggy_code': re.sub(pattern, replacement, source, count=1),
-                'bugs': [{
-                    'line_hint': '首次出现该运算符的位置',
-                    'description': description,
-                    'correct_version': correct_version,
-                }],
-                'message': '我试着写了一下，但老师说有问题，你能帮我看看吗？',
-            }
-
-    number = re.search(r'\breturn\s+(-?\d+)\b', source)
-    if number:
-        old_value = int(number.group(1))
-        new_value = old_value + 1
-        start, end = number.span(1)
-        return {
-            'buggy_code': source[:start] + str(new_value) + source[end:],
-            'bugs': [{
-                'line_hint': 'return 语句',
-                'description': '返回值被改成了相邻的错误值',
-                'correct_version': f'return {old_value}',
-            }],
-            'message': '我试着写了一下，但老师说有问题，你能帮我看看吗？',
-        }
-
-    semicolon = source.find(';')
-    if semicolon >= 0:
-        return {
-            'buggy_code': source[:semicolon] + source[semicolon + 1:],
-            'bugs': [{
-                'line_hint': '第一条语句末尾',
-                'description': '漏写了语句结束符',
-                'correct_version': ';',
-            }],
-            'message': '我试着写了一下，但老师说有问题，你能帮我看看吗？',
-        }
-
-    trimmed = source.rstrip()
-    if trimmed:
-        return {
-            'buggy_code': trimmed[:-1] + source[len(trimmed):],
-            'bugs': [{
-                'line_hint': '代码末尾',
-                'description': '末尾缺少一个必要字符',
-                'correct_version': trimmed[-1],
-            }],
-            'message': '我试着写了一下，但老师说有问题，你能帮我看看吗？',
-        }
-    return {
-        'buggy_code': 'int main() { return 1; }',
-        'bugs': [{
-            'line_hint': 'return 语句',
-            'description': '空参考下使用了错误返回值',
-            'correct_version': 'return 0',
-        }],
-        'message': '我试着写了一下，但老师说有问题，你能帮我看看吗？',
+    rules = {
+        "==": ("!=", "比较运算符写反"),
+        "<=": ("<", "边界条件少包含一个端点"),
+        ">=": (">", "边界条件少包含一个端点"),
+        "++": ("--", "循环变量更新方向错误"),
+        "--": ("++", "循环变量更新方向错误"),
     }
+    tokens = list(code_spans(source))
+    original = comparison_key(source)
+    operators = []
+    returns = []
+    terminators = []
+    for index, token in enumerate(tokens):
+        value = token.group()
+        if value in rules:
+            replacement, description = rules[value]
+            operators.append((token, replacement, description))
+        elif value.isdecimal() and len(value) < 10 and index and tokens[index - 1].group() == "return":
+            returns.append((token, str(int(value) + 1), "返回值被改成了相邻的错误值"))
+        elif value == ";":
+            terminators.append((token, "", "漏写了语句结束符"))
+
+    for token, replacement, description in operators + returns + terminators:
+        changed = source[:token.start()] + replacement + source[token.end():]
+        if not changed.strip() or comparison_key(changed) == original:
+            continue
+        line_number = source.count("\n", 0, token.start()) + 1
+        return {
+            "buggy_code": changed,
+            "bugs": [{
+                "line_hint": f"第 {line_number} 行",
+                "description": description,
+                "correct_version": token.group(),
+            }],
+            "message": "我试着写了一下，但老师说有问题，你能帮我看看吗？",
+        }
+    return {"buggy_code": "", "bugs": [], "message": "暂时无法生成待修复代码，请联系教师检查参考代码。"}
 
 
 def evaluate_feynman_code_fix(buggy_code: str, fixed_code: str, 
@@ -1188,7 +1222,7 @@ def evaluate_feynman_code_fix(buggy_code: str, fixed_code: str,
 3. 如果学生用自然语言描述修复，只要描述的方向正确就算通过
 
 请以JSON格式返回：
-{{"correct": true/false, "feedback": "简短评语", "identified_bugs": 识别出的bug数量}}"""
+{{"correct": true/false, "feedback": "简短评语", "evidence": ["逐项引用学生修复原文"]}}"""
 
     response = client.chat(
         [{"role": "system", "content": "你是编程教育评估员。以JSON格式返回评估结果。"},
@@ -1207,6 +1241,10 @@ def evaluate_feynman_code_fix(buggy_code: str, fixed_code: str,
     feedback = data.get('feedback')
     if type(is_correct) is not bool or not isinstance(feedback, str):
         raise RuntimeError("AI评估结果格式不符合预期，请稍后重试")
+    evidence = data.get("evidence")
+    if is_correct and (not isinstance(evidence, list) or len(evidence) != len(bugs)
+                       or not all(isinstance(e, str) and e.strip() and e in fixed_code for e in evidence)):
+        raise RuntimeError("AI评估缺少逐项修复证据")
     return is_correct, feedback
 
 
@@ -1263,7 +1301,8 @@ def _parse_json_object(text: str, default: dict = None) -> dict:
     return default or {}
 
 
-def check_quiz_equivalence(student_answer: str, correct_answer: str, question: str, reference_code: str) -> dict:
+def check_quiz_equivalence(student_answer: str, correct_answer: str, question: str, reference_code: str,
+                           *, report_unavailable: bool = False) -> dict:
     """
     使用大模型对学生填写的 C++ 代码行与标准预设进行语义等价性检查。
     返回 dict: {'equivalent': bool, 'reason': str}
@@ -1273,7 +1312,7 @@ def check_quiz_equivalence(student_answer: str, correct_answer: str, question: s
     
     client = SharedLLMClient()
     if not client.is_available():
-        return {'equivalent': False, 'reason': 'AI 评估服务不可用'}
+        return {'equivalent': None if report_unavailable else False, 'reason': 'AI 评估服务不可用'}
         
     system_prompt = """你是一个 C++ 编程教学评估专家。
 你的任务是判断学生在逐步填空答题时输入的 C++ 代码片段，是否与预设的标准答案在语义、逻辑和编译运行效果上是完全等价的。
@@ -1308,9 +1347,12 @@ def check_quiz_equivalence(student_answer: str, correct_answer: str, question: s
         {"role": "user", "content": user_content}
     ]
     
-    response = client.chat(
-        messages, temperature=0.1, max_tokens=200, request_kind="stage2"
-    )
+    try:
+        response = client.chat(
+            messages, temperature=0.1, max_tokens=200, request_kind="stage2"
+        )
+    except (TimeoutError, ConnectionError):
+        return {'equivalent': None if report_unavailable else False, 'reason': 'AI 评估服务不可用'}
     if response:
         try:
             # 清理 Markdown 代码块标记（如果有的话）
@@ -1336,5 +1378,5 @@ def check_quiz_equivalence(student_answer: str, correct_answer: str, question: s
         except Exception as e:
             print(f"解析等价性检查 JSON 失败: {e}, 原始响应: {response}")
             
-    return {'equivalent': False, 'reason': '检查失败'}
+    return {'equivalent': None if report_unavailable else False, 'reason': '检查失败'}
 

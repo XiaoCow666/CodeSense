@@ -73,6 +73,9 @@ def _local_execution_enabled(explicit_value=None) -> bool:
         or os.environ.get('FLASK_CONFIG')
         or 'development'
     ).strip().lower()
+    flag = os.environ.get('LOCAL_CODE_EXECUTION_ENABLED')
+    if flag is not None and flag.strip().lower() not in {'1', 'true', 'yes', 'y', 'on'}:
+        return False
     return config_name not in {'production', 'prod'}
 
 
@@ -520,6 +523,34 @@ def _run_bounded_process(
         'error': stdout_reader.error or stderr_reader.error,
         'time_ms': int((time.monotonic() - started_at) * 1000),
     }
+
+
+def check_cpp_syntax(source_code: str) -> bool | None:
+    """Use the bounded compiler runner without linking or running student code.
+
+    Return None for unavailable infrastructure, False for C++ diagnostics.
+    """
+    if not _local_execution_enabled():
+        return None
+    compiler = _find_compiler()
+    if not compiler:
+        return None
+    try:
+        with tempfile.TemporaryDirectory() as work_dir:
+            env = _sandbox_environment(work_dir, compiler)
+            result = _run_bounded_process(
+                [compiler, "-std=c++17", "-fsyntax-only", "-fmax-errors=1", "-x", "c++", "-"],
+                input_data=source_code, work_dir=work_dir, env=env, timeout=COMPILE_TIMEOUT,
+            )
+    except OSError:
+        return None
+    if result["reason"] or result["returncode"] not in (0, 1):
+        return None
+    if result["returncode"] == 0:
+        return True
+    if "fatal error:" in result["stderr"] or "error:" not in result["stderr"]:
+        return None
+    return False
 
 
 def compile_cpp(source_code: str, work_dir: str) -> Tuple[bool, str, str]:
