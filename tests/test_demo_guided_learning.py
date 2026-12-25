@@ -119,6 +119,29 @@ class DemoGuidedLearningTestCase(unittest.TestCase):
         self.assertTrue(payload['preset']['algorithm_summary'])
         self.assertEqual(payload['preset']['difficulty']['feynman_rounds'], 2)
 
+    def test_streamed_guidance_stays_in_demo_database(self):
+        from routes.thinking import _stage1_questions
+
+        run_id = self._login_demo()
+        aid = self._demo_assignment_id(run_id)
+        sid = self.client.post('/thinking/api/start_session', json={'assignment_id': aid}).json['session_id']
+        with self.app.app_context():
+            self.assertTrue(activate_demo_run(run_id))
+            preset = AssignmentThinkingPreset.query.filter_by(assignment_id=aid).one()
+            answers = '\n'.join(
+                f'【问题 {i}】：{question}\n【回答】：answer {i}'
+                for i, question in enumerate(_stage1_questions(preset), 1)
+            )
+        with patch('routes.thinking.evaluate_description', return_value=(80, 'ok')):
+            response = self.client.post('/thinking/api/stage1/submit', buffered=True,
+                                        headers={'Accept': 'text/event-stream'},
+                                        json={'session_id': sid, 'description': answers, 'request_id': 'demo'})
+        self.assertIn(b'"passed":true', response.data)
+        with self.app.app_context():
+            self.assertEqual(ThinkingStageLog.query.count(), 0)
+            self.assertTrue(activate_demo_run(run_id))
+            self.assertEqual(db.session.get(ThinkingSession, sid).current_stage, 2)
+
     def test_regular_student_arena_has_adaptive_paths_without_demo_shortcuts(self):
         self.client.post('/login', data={
             'username': 'regular_student',

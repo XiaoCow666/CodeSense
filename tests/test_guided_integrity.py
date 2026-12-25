@@ -1,4 +1,5 @@
 """Guided learning regressions for delayed writes, retries and versioned evidence."""
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
@@ -338,3 +339,40 @@ def test_all_visible_questions_required_before_assessment(guided, monkeypatch, d
     with app.app_context():
         session = db.session.get(ThinkingSession, sid)
         assert session.current_stage == 2 and session.stage1_description == complete
+
+
+def test_guided_stream_persists_all_stages_with_local_execution_disabled(guided, monkeypatch):
+    app, aid = guided
+    monkeypatch.setitem(app.config, 'LOCAL_CODE_EXECUTION_ENABLED', False)
+    monkeypatch.setattr('utils.sandbox_runner._find_compiler', lambda: pytest.fail('compiler lookup'))
+    client = student(app)
+    sid = start_guided(client, aid)['session_id']
+
+    def stream(action, request_id, **fields):
+        response = client.post(
+            '/thinking/api/' + action, headers={'Accept': 'text/event-stream'}, buffered=True,
+            json={'session_id': sid, 'request_id': request_id, **fields},
+        )
+        events = [json.loads(line[6:]) for line in response.get_data(as_text=True).splitlines()
+                  if line.startswith('data: ')]
+        assert events and events[-1]['type'] == 'done', events
+        return events[-1]['result']
+
+    assert stream('stage1/submit', 'description', description=DESCRIPTION)['passed']
+    monkeypatch.setattr(thinking, 'generate_stage2_hint_stream', lambda *_: iter(['hint']))
+    hint = client.post('/thinking/api/stage2/hint', headers={'Accept': 'text/event-stream'}, buffered=True,
+                       json={'session_id': sid, 'current_blocks': ['1']})
+    assert b'"hint_count":1' in hint.data
+    assert stream('stage2/verify', 'quiz', quiz_answers={'1': 'i<=3'})['passed']
+    for index, message in enumerate(('请小明先问我。', DESCRIPTION.split('：')[1])):
+        reply = stream('stage3/forum/message', f'forum-{index}', target_role='student_agent', message=message)
+    assert reply['primary']['buggy_code']
+    assert stream('stage3/fix_code', 'fix', fixed_code=REFERENCE)['correct']
+    with app.app_context():
+        session = db.session.get(ThinkingSession, sid)
+        assert session.status == 'completed' and session.completed_at
+        assert session.stage2_completed and session.stage3_completed
+        assert session.stage2_hint_count == 1
+        assert json.loads(session.stage2_block_order) == {'1': 'i<=3'}
+        passes = session.logs.filter_by(event_type='stage_pass').order_by(ThinkingStageLog.id).all()
+        assert [event.stage for event in passes] == [1, 2, 3]

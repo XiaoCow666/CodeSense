@@ -68,3 +68,18 @@ def test_stream_text_chunks_preserve_cached_text_without_character_pacing():
     assert "".join(chunks) == text
     assert all(0 < len(chunk) <= 32 for chunk in chunks)
     assert len(chunks) < len(text) / 2
+
+
+def test_expired_demo_stream_does_not_run_against_default_database(monkeypatch):
+    from services import demo_database
+
+    monkeypatch.setattr(demo_database, 'current_demo_run_id', lambda: 'expired')
+    monkeypatch.setattr(demo_database, 'is_active_demo_run', lambda run_id: False)
+    monkeypatch.setattr(demo_database, 'activate_live_demo_run', lambda run_id: False)
+
+    app = Flask(__name__)
+    events = iter([sse_event({'type': 'done'})])
+    with app.test_request_context('/'):
+        response = sse_response(events)
+        assert b'"error_code":"DEMO_EXPIRED"' in response.data
+        assert next(events) == sse_event({'type': 'done'})
