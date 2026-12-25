@@ -1305,7 +1305,7 @@ class SharedLLMClient:
             endpoint = urlsplit(str(getattr(state.client, "base_url", "")))
             if endpoint.hostname == "api.deepseek.com" and kwargs["model"].startswith("deepseek-"):
                 # Structured teaching responses need their budget for the JSON result.
-                budgets = {"batch": 4096, "stage1": 1024, "stage2": 512, "stage3": 2048}
+                budgets = {"batch": 4096, "stage1": 1024, "stage2": 512, "stage3": 2048, "submission": max_tokens}
                 if request_kind in budgets:
                     kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
                     kwargs["max_tokens"] = max(max_tokens, budgets[request_kind])

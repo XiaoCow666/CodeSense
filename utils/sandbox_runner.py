@@ -12,6 +12,7 @@ import re
 import signal
 import threading
 import time
+from uuid import uuid4
 from typing import Any, Dict, List, Tuple
 
 # 超时时间（秒）
@@ -602,65 +603,53 @@ def _run_single_test_command(
     expected_output: str,
     work_dir: str,
 ) -> Dict:
-    """
-    运行单个测试用例。
-    返回结果字典：{passed, actual_output, expected_output, error, time_ms}
-    """
+    try:
+        compiler = _find_compiler()
+        completed = _run_bounded_process(
+            command, input_data=input_data, work_dir=work_dir,
+            env=_sandbox_environment(work_dir, compiler or ''), timeout=RUN_TIMEOUT,
+        )
+    except OSError:
+        completed = dict(reason='launch_error', error='无法启动评测进程', stdout='', time_ms=0)
+    return _case_result(completed, expected_output)
+
+
+def _case_result(completed, expected_output):
     result = {
         'passed': False,
-        'actual_output': '',
+        'actual_output': completed['stdout'],
         'expected_output': expected_output,
         'error': None,
-        'time_ms': 0,
+        'time_ms': completed['time_ms'],
         'termination_reason': None,
     }
-    try:
-        # Student programs receive the same credential-free environment.
-        compiler = _find_compiler()
-        env = _sandbox_environment(work_dir, compiler or '')
-
-        completed = _run_bounded_process(
-            command,
-            input_data=input_data,
-            work_dir=work_dir,
-            env=env,
-            timeout=RUN_TIMEOUT,
-        )
-        result['time_ms'] = completed['time_ms']
-        result['actual_output'] = completed['stdout']
-
-        if completed['reason'] == 'stdout_limit':
-            result['termination_reason'] = 'stdout_limit'
-            result['error'] = f'标准输出超过限制（{MAX_OUTPUT_LEN} 字节），已终止运行进程'
-            return result
-        if completed['reason'] == 'stderr_limit':
-            result['termination_reason'] = 'stderr_limit'
-            result['error'] = f'标准错误输出超过限制（{MAX_OUTPUT_LEN} 字节），已终止运行进程'
-            return result
-        if completed['reason'] == 'timeout':
-            result['termination_reason'] = 'timeout'
-            result['error'] = f'运行超时（超过 {RUN_TIMEOUT} 秒）'
-            return result
-        if completed['reason']:
-            result['termination_reason'] = completed['reason']
-            result['error'] = f'运行出错：{completed["error"] or completed["reason"]}'
-            return result
-
-        if completed['returncode'] != 0:
-            result['termination_reason'] = 'runtime_error'
-            stderr = completed['stderr'][:_MAX_ERROR_DETAIL_LEN] if completed['stderr'] else ''
-            result['error'] = f'程序运行时错误（退出码 {completed["returncode"]}）' + (f'：{stderr}' if stderr else '')
-            return result
-
-        # 比较输出（标准化后）
-        if _normalize_output(completed['stdout']) == _normalize_output(expected_output):
-            result['passed'] = True
+    if completed['reason'] == 'stdout_limit':
+        result['termination_reason'] = 'stdout_limit'
+        result['error'] = f'标准输出超过限制（{MAX_OUTPUT_LEN} 字节），已终止运行进程'
+        return result
+    if completed['reason'] == 'stderr_limit':
+        result['termination_reason'] = 'stderr_limit'
+        result['error'] = f'标准错误输出超过限制（{MAX_OUTPUT_LEN} 字节），已终止运行进程'
+        return result
+    if completed['reason'] == 'timeout':
+        result['termination_reason'] = 'timeout'
+        result['error'] = f'运行超时（超过 {RUN_TIMEOUT} 秒）'
+        return result
+    if completed['reason']:
+        result['termination_reason'] = completed['reason']
+        result['error'] = f'运行出错：{completed["error"] or completed["reason"]}'
         return result
 
-    except Exception as e:
-        result['termination_reason'] = 'launch_error'
-        result['error'] = f'运行出错：{str(e)}'
+    if completed['returncode'] != 0:
+        result['termination_reason'] = 'runtime_error'
+        stderr = completed['stderr'][:_MAX_ERROR_DETAIL_LEN] if completed['stderr'] else ''
+        result['error'] = f'程序运行时错误（退出码 {completed["returncode"]}）' + (f'：{stderr}' if stderr else '')
         return result
+
+    # 比较输出（标准化后）
+    if _normalize_output(completed['stdout']) == _normalize_output(expected_output):
+        result['passed'] = True
+    return result
 
 
 def run_single_test(exe_path: str, input_data: str, expected_output: str, work_dir: str) -> Dict:
@@ -674,6 +663,104 @@ def run_single_test(exe_path: str, input_data: str, expected_output: str, work_d
         expected_output=expected_output,
         work_dir=work_dir,
     )
+
+
+def _container_process(image, binary, input_data, *, compiling):
+    """One rootless container per compilation or case. Only the executable crosses the boundary."""
+    if platform.system() != 'Linux' or os.geteuid() == 0:
+        raise OSError('Rootless Linux Podman required')
+    if not re.fullmatch(r'(?:sha256:)?[0-9a-f]{64}', image):
+        raise OSError('Expected a local judge image ID')
+    timeout = COMPILE_TIMEOUT if compiling else RUN_TIMEOUT
+    name = 'codesense-' + uuid4().hex
+    mode = 'rw' if compiling else 'ro'
+    command = [
+        '/usr/bin/podman', 'run', '--rm', '--interactive', '--pull=never',
+        '--name', name, '--network=none', '--http-proxy=false', '--cap-drop=all',
+        '--security-opt=no-new-privileges', '--userns=keep-id', '--read-only',
+        '--read-only-tmpfs=false', '--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777',
+        '--pids-limit=64', '--memory=512m', '--cpus=1', '--ulimit=fsize=16777216:16777216',
+        '--log-driver=none', '--stop-timeout=0', f'--timeout={timeout + 2}',
+        '--volume', f'{binary}:/solution:{mode},Z',
+        '--entrypoint', '/bin/sh', image.removeprefix('sha256:'),
+    ]
+    if compiling:
+        command.extend(['-c', 'g++ -x c++ -std=c++17 -O2 -Wall -o /tmp/program - || exit $?; '
+                              'cat /tmp/program > /solution || exit 125'])
+    else:
+        # Keep Podman startup errors distinct from a student's exit(125..127).
+        command.extend(['-c', 'test -x /solution || exit 126; /solution; rc=$?; '
+                              'case "$rc" in 125|126|127) exit 1;; *) exit "$rc";; esac'])
+    env = {key: os.environ[key] for key in ('HOME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS')
+           if key in os.environ}
+    env['PATH'] = '/usr/local/bin:/usr/bin:/bin'
+    result = _run_bounded_process(
+        command, input_data=input_data, work_dir=os.path.dirname(binary), env=env, timeout=timeout,
+    )
+    if result['reason']:
+        # Terminating the CLI alone may leave its container running. Podman's
+        # own timeout remains active even if the whole worker is interrupted.
+        subprocess.run(
+            ['/usr/bin/podman', 'rm', '--force', '--ignore', name], env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True,
+        )
+    elif result['returncode'] in {125, 126, 127}:
+        raise OSError('Isolated judge could not start')
+    return result
+
+
+def _isolated_tests(source, cases, image):
+    with tempfile.TemporaryDirectory() as work_dir:
+        binary = os.path.join(work_dir, 'solution')
+        with open(binary, 'xb'):
+            pass
+        os.chmod(binary, 0o700)
+        completed = _container_process(image, binary, source, compiling=True)
+        if completed['reason'] in {'launch_error', 'read_error'}:
+            raise OSError('Isolated compiler unavailable')
+        if completed['reason'] or completed['returncode']:
+            return {
+                'compiler_available': True, 'compile_success': False, 'status': 'compile_error',
+                'compile_error': completed['stderr'][:2000] or '编译超时或编译输出超限',
+                'passed': 0, 'total': len(cases), 'details': [],
+            }
+
+        def run_case(case):
+            result = _container_process(image, binary, case.get('input_data', ''), compiling=False)
+            return _case_result(result, case.get('expected_output', ''))
+
+        return _collect_cases(cases, run_case)
+
+
+def _collect_cases(test_cases, run_case):
+    details = []
+    passed = 0
+    for idx, tc in enumerate(test_cases):
+        res = run_case(tc)
+        res['case_id'] = tc.get('id', idx + 1)
+        res['is_public'] = tc.get('is_public', False)
+        res['order_index'] = idx + 1
+        if res['passed']:
+            passed += 1
+        details.append(res)
+
+    total = len(test_cases)
+    if passed == total:
+        status = 'passed'
+    elif passed == 0:
+        status = 'failed'
+    else:
+        status = 'partial'
+
+    return {
+        'compiler_available': True,
+        'compile_success': True,
+        'compile_error': '',
+        'passed': passed,
+        'total': total,
+        'status': status,
+        'details': details,
+    }
 
 
 def run_test_cases(
@@ -710,6 +797,12 @@ def run_test_cases(
             'status': 'no_cases',
             'details': [],
         }
+
+    from flask import current_app, has_app_context
+
+    image = current_app.config.get('SUBMISSION_JUDGE_IMAGE') if has_app_context() else None
+    if image:
+        return _isolated_tests(source_code, test_cases, image)
 
     if not _local_execution_enabled(local_execution_enabled):
         return {
@@ -751,37 +844,9 @@ def run_test_cases(
                 'details': [],
             }
 
-        # 运行每个测试用例
-        details = []
-        passed = 0
-        for idx, tc in enumerate(test_cases):
-            res = run_single_test(
-                exe_path,
-                tc.get('input_data', ''),
-                tc.get('expected_output', ''),
-                work_dir
+        def run_case(case):
+            return run_single_test(
+                exe_path, case.get('input_data', ''), case.get('expected_output', ''), work_dir
             )
-            res['case_id'] = tc.get('id', idx + 1)
-            res['is_public'] = tc.get('is_public', False)
-            res['order_index'] = idx + 1
-            if res['passed']:
-                passed += 1
-            details.append(res)
 
-        total = len(test_cases)
-        if passed == total:
-            status = 'passed'
-        elif passed == 0:
-            status = 'failed'
-        else:
-            status = 'partial'
-
-        return {
-            'compiler_available': True,
-            'compile_success': True,
-            'compile_error': '',
-            'passed': passed,
-            'total': total,
-            'status': status,
-            'details': details,
-        }
+        return _collect_cases(test_cases, run_case)

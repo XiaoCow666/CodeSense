@@ -402,11 +402,11 @@ def test_truncated_grading_response_is_retried_and_never_cached(monkeypatch):
 
 
 def test_deepseek_guided_requests_reserve_budget_for_structured_output():
-    fake = FakeProviderClient(["ok"] * 5)
+    fake = FakeProviderClient(["ok"] * 6)
     fake.base_url = "https://api.deepseek.com/v1"
     client = make_client({LLMProvider.OPENAI: fake})
     client._provider_states[LLMProvider.OPENAI].model = "deepseek-flash"
-    for kind, minimum in (("batch", 4096), ("stage1", 1024), ("stage2", 512), ("stage3", 2048)):
+    for kind, minimum in (("batch", 4096), ("stage1", 1024), ("stage2", 512), ("stage3", 2048), ("submission", 200)):
         assert client.chat([{"role": "user", "content": kind}], request_kind=kind, max_tokens=200) == "ok"
         call = fake.completions.calls[-1]
         assert call["extra_body"] == {"thinking": {"type": "disabled"}}

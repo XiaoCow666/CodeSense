@@ -34,7 +34,6 @@ from utils.upload_safety import UploadValidationError, validate_upload
 from services.ai_evaluator import AIEvaluator
 from services.api_keys import api_keys  # 导入 API 密钥管理器
 from services.demo_database import current_demo_run_id
-from services.direct_code_path import complete_direct_code_session_for_submission
 from services.action_center import build_action_center
 from services.knowledge_rag import (
     MAX_EVIDENCE,
@@ -70,17 +69,14 @@ from services.learning_capture import (
     positive_id,
     record_submission,
     record_submission_acceptance,
-    record_submission_event,
     start_ai_turn,
     submission_evaluation_started,
 )
 from tasks.submission_tasks import (
     evaluate_submission_async,
-    observe_submission_sandbox,
-    _refresh_assignment_stats,
-    _refresh_user_stats,
+    grade_claimed_submission,
+    record_grade_failure,
 )
-from utils.scoring import normalize_evaluation_score, normalize_feedback_text
 from tasks.submission_queue import (
     SubmissionQueueUnavailable,
     get_submission_job_status,
@@ -859,131 +855,54 @@ def submit_code():
                 data={"submission_id": submission_id, "score": submission.score, "status": submission.status},
             )
         
-        # The inline endpoint keeps its legacy scoring contract. Sandbox evidence
-        # is collected independently so an AI outage cannot erase it.
-        sandbox_result = None
+        def inline_evaluator(code, assignment_title):
+            return evaluate_cpp_code(code_str=code, model=None, assignment_title=assignment_title)
+
         try:
-            sandbox_result = observe_submission_sandbox(
-                submission_id, assignment_id, code, run_id="inline", language=language,
-            )
-        except Exception:
-            db.session.rollback()
-            current_app.logger.warning("同步评测沙箱未完成 submission_id=%s", submission_id)
+            grade_claimed_submission(submission, "inline", inline_evaluator, demo_run_id=demo_run_id)
+        except Exception as error:
+            current_app.logger.warning("评测异常 submission_id=%s error_type=%s", submission_id, type(error).__name__)
+            if record_grade_failure(submission_id, "inline", error):
+                return error_response("代码评估失败，请稍后重试", 500)
 
-        ai_evaluation_completed = False
+        from tasks.submission_tasks import refresh_student_learning_index
+
         try:
-            score, feedback = evaluate_cpp_code(
-                code_str=code, 
-                model=None, 
-                assignment_title=assignment.title
-            )
-            ai_evaluation_completed = True
-            feedback = normalize_feedback_text(feedback)
-            
-            # 更新提交记录
-            submission.score = normalize_evaluation_score(score, scale=100)
-            submission.feedback = feedback
-            submission.status = 'evaluated'
-            if sandbox_result is not None:
-                submission.sandbox_status = sandbox_result["status"]
-                submission.sandbox_passed = sandbox_result["passed"]
-                submission.sandbox_total = sandbox_result["total"]
-                submission.sandbox_detail = json.dumps(
-                    sandbox_result["details"], ensure_ascii=False
-                )
-            complete_direct_code_session_for_submission(submission)
-            
-            # 检查是否有AI反馈
-            # 尝试从评估结果中提取AI反馈
-            if isinstance(feedback, str) and ('{' in feedback or '}' in feedback):
-                try:
-                    pattern = r'{.*}'
-                    matches = re.search(pattern, feedback, re.DOTALL)
-                    if matches:
-                        json_str = matches.group(0)
-                        try:
-                            feedback_data = json.loads(json_str)
-                            if 'feedback' in feedback_data:
-                                ai_feedback = normalize_feedback_text(feedback_data['feedback'])
-                                submission.ai_feedback = ai_feedback
-                        except Exception as e:
-                            current_app.logger.warning('解析 AI 反馈 JSON 失败: %s', type(e).__name__)
-                except Exception as e:
-                    current_app.logger.warning('处理 AI 反馈失败: %s', type(e).__name__)
-            
-            # 两条提交入口使用同一组历史记录重新计算统计结果。
-            _refresh_assignment_stats(assignment)
-            _refresh_user_stats(student_id)
-
-            record_submission_event(
-                submission_id, "ai_evaluation", run_id="inline", status="completed",
-            )
-            record_submission_event(
-                submission_id, "evaluation_finished", run_id="inline", status="completed",
-            )
-            
-            db.session.commit()
-
-            from services.student_vector_store import StudentVectorRebuildError
-            from tasks.submission_tasks import refresh_student_learning_index
-
-            try:
-                refresh_student_learning_index(student_id)
-            except StudentVectorRebuildError as vector_error:
-                current_app.logger.warning(
-                    "提交完成后学生学习索引更新失败: %s",
-                    type(vector_error).__name__,
-                )
-
-            # 与网页提交保持一致：每次成功提交都刷新学生能力分析。
-            # demo 请求携带 run id，后台任务因此只会写入当前临时库。
-            try:
-                from tasks.ability_analysis import trigger_analysis_if_needed
-
-                AbilityTrend.mark_as_outdated(student_id)
-                trigger_analysis_if_needed(
-                    student_id,
-                    demo_run_id=current_demo_run_id(),
-                )
-            except Exception as analysis_error:
-                current_app.logger.warning(
-                    "提交后的能力分析刷新未启动: %s",
-                    type(analysis_error).__name__,
-                )
-            
-            return api_response(
-                success=True,
-                message="代码提交成功",
-                data={
-                    'submission_id': submission.id,
-                    'score': submission.score,
-                    'status': submission.status
-                }
-            )
-            
-        except Exception as e:
-            # 评估可能在事务中途失败，先回滚会话再保存可恢复的失败状态。
+            refresh_student_learning_index(student_id)
+        except Exception as vector_error:
             db.session.rollback()
-            submission.status = 'failed'
-            submission.feedback = f'代码评估失败: {str(e)}'
-            record_submission_event(
-                submission_id, "ai_evaluation", run_id="inline",
-                status="completed" if ai_evaluation_completed else "failed",
-                error_code=None if ai_evaluation_completed else "ai_evaluation_failed",
+            current_app.logger.warning(
+                "提交完成后学生学习索引更新失败: %s",
+                type(vector_error).__name__,
             )
-            record_submission_event(
-                submission_id, "evaluation_finished", run_id="inline",
-                status="failed", error_code="evaluation_failed",
-                details={"exception_type": type(e).__name__},
+
+        # 与网页提交保持一致：每次成功提交都刷新学生能力分析。
+        # demo 请求携带 run id，后台任务因此只会写入当前临时库。
+        try:
+            from tasks.ability_analysis import trigger_analysis_if_needed
+
+            AbilityTrend.mark_as_outdated(student_id)
+            trigger_analysis_if_needed(
+                student_id,
+                demo_run_id=current_demo_run_id(),
             )
-            db.session.commit()
-            current_app.logger.exception(
-                '评估代码失败，提交已标记为 failed (submission_id=%s)',
-                submission.id,
+        except Exception as analysis_error:
+            db.session.rollback()
+            current_app.logger.warning(
+                "提交后的能力分析刷新未启动: %s",
+                type(analysis_error).__name__,
             )
-            
-            return error_response("代码评估失败，请稍后重试", 500)
-            
+
+        return api_response(
+            success=True,
+            message="代码提交成功",
+            data={
+                'submission_id': submission.id,
+                'score': submission.score,
+                'status': submission.status
+            }
+        )
+
     except _InvalidLearningCapture as error:
         db.session.rollback()
         return error_response(str(error), 400)

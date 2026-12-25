@@ -287,3 +287,54 @@ def test_ability_profiles_use_only_dimension_scores_with_model_reasons(tmp_path)
         assert "旧记录班级" not in User.get_class_average_scores()
         db.session.remove()
         db.drop_all()
+
+
+def test_malformed_dimensions_retry_once_with_configured_budget(monkeypatch):
+    from config import Config
+    from services.ai_evaluator import AIEvaluator
+    from services.llm_client import SharedLLMClient
+
+    calls = []
+    expected = dict(algorithm_score=50, style_score=20, functionality_score=70,
+                    efficiency_score=90, readability_score=40, feedback="建议")
+    def chat(self, **kwargs):
+        calls.append(kwargs)
+        return '{"algorithm_score":' if len(calls) == 1 else json.dumps(expected)
+
+    monkeypatch.setattr(Config, "SUBMISSION_AI_MAX_TOKENS", 4096)
+    monkeypatch.setattr(SharedLLMClient, "chat", chat)
+    assert AIEvaluator("dummy").evaluate_code("int main() {}", "标题") == expected
+    assert [call["max_tokens"] for call in calls] == [4096, 4096]
+    assert all(call["provider"] == "zhipu" for call in calls)
+    assert calls[0]["messages"] != calls[1]["messages"]
+
+
+def test_missing_production_provider_cannot_issue_a_placeholder_grade(monkeypatch):
+    from utils import code_evaluator
+
+    app = Flask(__name__)
+    app.config["CODESENSE_CONFIG_NAME"] = "production"
+    monkeypatch.setattr(code_evaluator, "ai_initialized", True)
+    monkeypatch.setattr(code_evaluator, "use_llm", False)
+    with app.app_context(), pytest.raises(RuntimeError, match="代码评分服务未配置"):
+        code_evaluator.evaluate_cpp_code("int main() {}")
+
+
+def test_formal_ai_score_never_guesses_from_malformed_text(monkeypatch):
+    from types import SimpleNamespace
+    from utils.llm_evaluator import LLMEvaluator
+
+    reviewer = LLMEvaluator.__new__(LLMEvaluator)
+    reviewer.model_name = "test"
+    reviewer.strict_mode = False
+    calls = []
+
+    def respond(**kwargs):
+        calls.append(kwargs)
+        message = SimpleNamespace(content="未能完成评估")
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    monkeypatch.setattr(reviewer, "_chat_completions_create", respond)
+    with pytest.raises(RuntimeError, match="代码评分服务暂时不可用"):
+        reviewer.evaluate_code("int main() {}", require_result=True)
+    assert len(calls) == 2 and calls[0]["messages"] != calls[1]["messages"]

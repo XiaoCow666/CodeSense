@@ -97,3 +97,45 @@ def test_enabled_syntax_check_uses_bounded_sandbox():
     assert kwargs['timeout'] == sandbox_runner.COMPILE_TIMEOUT
     assert 'SECRET_KEY' not in kwargs['env']
     assert kwargs['env']['HOME'] == kwargs['env']['TMP'] == kwargs['work_dir']
+
+
+def test_container_judge_isolates_each_case_and_never_calls_host_compiler(monkeypatch):
+    app = Flask(__name__)
+    app.config.update(LOCAL_CODE_EXECUTION_ENABLED=False, SUBMISSION_JUDGE_IMAGE="a" * 64)
+    monkeypatch.setattr(sandbox_runner.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(os, "geteuid", lambda: 1001, raising=False)
+    monkeypatch.setenv("DATABASE_URL", "sensitive")
+    calls = []
+
+    def run(command, input_data, work_dir, env, timeout):
+        assert "DATABASE_URL" not in env
+        assert "--network=none" in command and "--read-only" in command
+        assert "--pull=never" in command and "--cap-drop=all" in command
+        assert command[0] == "/usr/bin/podman"
+        calls.append((command, input_data))
+        return {"returncode": 0, "reason": None, "time_ms": 1, "stdout": input_data, "stderr": ""}
+
+    cases = [{"input_data": "abc", "expected_output": "abc"}, {"input_data": "d", "expected_output": "e"}]
+    with app.app_context(), patch.object(sandbox_runner, "_find_compiler") as host, \
+            patch.object(sandbox_runner, "_run_bounded_process", side_effect=run):
+        result = sandbox_runner.run_test_cases("source", cases)
+        host.assert_not_called()
+    assert [data for _, data in calls] == ["source", "abc", "d"]
+    assert len({cmd[cmd.index("--name") + 1] for cmd, _ in calls}) == 3
+    assert all(cmd[cmd.index("--volume") + 1].endswith(":ro,Z") for cmd, _ in calls[1:])
+    assert result["status"] == "partial" and result["passed"] == 1
+
+
+@pytest.mark.parametrize("image", ["gcc:latest", "a" * 64])
+def test_judge_failure_never_falls_back_to_host(monkeypatch, image):
+    app = Flask(__name__)
+    app.config.update(LOCAL_CODE_EXECUTION_ENABLED=True, SUBMISSION_JUDGE_IMAGE=image)
+    monkeypatch.setattr(sandbox_runner.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(os, "geteuid", lambda: 1001, raising=False)
+    with app.app_context(), patch.object(sandbox_runner, "_find_compiler") as host, \
+            patch.object(sandbox_runner, "_run_bounded_process", return_value={
+                "returncode": 125, "reason": None,
+            }) as runner, pytest.raises(OSError):
+        sandbox_runner.run_test_cases("source", [{"input_data": "x", "expected_output": "x"}])
+    host.assert_not_called()
+    assert runner.call_count == int(len(image) == 64)

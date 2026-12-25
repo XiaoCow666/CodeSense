@@ -64,8 +64,10 @@ function submitCodeViaAPI() {
             showSubmissionMessage("代码已提交，后台评测中，请稍候。", "info");
             return pollSubmissionUntilEvaluated(submission.submission_id)
                 .then(result => {
-                    showSubmissionMessage(`代码评测完成! 评分: ${result.score}/100`, "success");
-                    window.location.href = `/assignments/view_submission/${submission.submission_id}`;
+                    if (result.status === "evaluated") {
+                        showSubmissionMessage(`代码评测完成! 评分: ${result.score}/100`, "success");
+                    }
+                    window.location.href = `/view_submission/${submission.submission_id}`;
                 });
         }
 
@@ -73,7 +75,7 @@ function submitCodeViaAPI() {
         showSubmissionMessage(`代码提交成功! 评分: ${submission.score}/100`, "success");
         if (submission.submission_id) {
             setTimeout(() => {
-                window.location.href = `/assignments/view_submission/${submission.submission_id}`;
+                window.location.href = `/view_submission/${submission.submission_id}`;
             }, 1500);
         } else {
             setTimeout(() => {
@@ -108,7 +110,13 @@ function pollSubmissionUntilEvaluated(submissionId, attempt = 0) {
             if (data.queue_status === "unavailable") {
                 throw new Error("评测队列暂时不可用，请稍后重试。");
             }
-            if (data.status === "failed" || data.queue_status === "expired") {
+            if (data.queue_error) {
+                throw new Error(data.queue_error);
+            }
+            if (data.status === "failed") {
+                return data;
+            }
+            if (data.queue_status === "expired") {
                 throw new Error("评测任务已过期或失败，请重新提交。");
             }
             return new Promise(resolve => setTimeout(resolve, 1500))

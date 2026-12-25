@@ -4,6 +4,7 @@
 from flask import Blueprint, render_template, request, redirect, url_for, flash, Response, current_app, jsonify, abort, send_file
 from flask_login import current_user
 from models import (
+    SubmissionEvent,
     db,
     User,
     Assignment,
@@ -1187,8 +1188,19 @@ def view_submission(submission_id):
                 submission.id,
                 current_user.student_id,
             )
+        compile_message = None
+        if submission.sandbox_status == "compile_error":
+            compile_message = db.session.query(SubmissionEvent.message).filter_by(
+                submission_id=submission.id, event_type="compile",
+            ).order_by(SubmissionEvent.id.desc()).limit(1).scalar()
+        review_event = SubmissionEvent.query.filter(
+            SubmissionEvent.submission_id == submission.id,
+            SubmissionEvent.event_type.in_(("ai_pending", "ai_evaluation", "regrade")),
+        ).order_by(SubmissionEvent.id.desc()).first()
         return render_template(
             'submission_detail.html',
+            compile_message=compile_message,
+            ai_review_status=review_event.status if review_event else None,
             submission=submission,
             assignment=assignment,
             review=review,

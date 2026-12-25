@@ -297,8 +297,10 @@
                 setTimeout(() => {
                     window.location.href = finalResultUrl;
                 }, 800);
+            } else if (data.queue_error) {
+                showPollingError(data.queue_error, true);
             } else if (data.status === 'failed') {
-                showPollingError('评测任务失败，请重新提交。', true);
+                window.location.href = finalResultUrl;
             } else if (data.queue_status === 'unavailable') {
                 showPollingError('评测队列暂时不可用，请稍后重新检查状态或查看提交记录。');
             } else {

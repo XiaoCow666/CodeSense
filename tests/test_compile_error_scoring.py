@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from app import create_app
 from config import TestingConfig
-from models import Assignment, Submission, TestCase, User, db
+from models import Assignment, Submission, SubmissionEvent, TestCase, User, db
 import tasks.submission_tasks as worker_tasks
 
 
@@ -201,3 +201,90 @@ def test_compile_error_with_zero_passed_scores_zero(app_with_submission):
             # 验证上限是 min() 而非固定赋值 1
             assert updated.score == 0
             assert updated.score <= 1
+
+
+def test_ai_outage_and_session_failure_cannot_revoke_grade(app_with_submission, monkeypatch):
+    app, sid, _ = app_with_submission
+    monkeypatch.setattr("tasks.ability_analysis.trigger_analysis_if_needed", lambda *a, **kw: True)
+    sandbox = {"status": "partial", "passed": 1, "total": 2, "details": []}
+    seen = []
+
+    def unavailable(code, **kwargs):
+        # The grade must already be visible outside the worker transaction.
+        with app.app_context():
+            seen.append(db.session.get(Submission, sid).score)
+        raise RuntimeError("offline")
+
+    with app.app_context(), patch.object(worker_tasks, "run_test_cases", return_value=sandbox), \
+            patch.object(worker_tasks, "evaluate_cpp_code", unavailable), \
+            patch.object(worker_tasks, "complete_direct_code_session_for_submission", side_effect=RuntimeError):
+        assert worker_tasks.run_formal_submission_evaluation(sid) == "evaluated"
+        row = db.session.get(Submission, sid)
+        assert seen == [50]
+        assert (row.status, row.score, row.sandbox_passed) == ("evaluated", 50, 1)
+        assert row.assignment.count == row.user.submit_count == 1
+        events = SubmissionEvent.query.filter_by(submission_id=sid, status="failed").all()
+        assert {e.error_code for e in events} == {"learning_update_failed", "ai_evaluation_failed"}
+
+
+@pytest.mark.parametrize("reason", ["unavailable", "launch_error", "read_error"])
+def test_platform_outage_retries_and_regrades_same_record_once(app_with_submission, monkeypatch, reason):
+    app, sid, title = app_with_submission
+    monkeypatch.setattr("tasks.ability_analysis.trigger_analysis_if_needed", lambda *a, **kw: True)
+    outage = {
+        "status": "unavailable" if reason == "unavailable" else "failed",
+        "passed": 0, "total": 2, "details": [{"termination_reason": reason}],
+    }
+    passed = {"status": "passed", "passed": 2, "total": 2, "details": []}
+    with app.app_context(), patch.object(worker_tasks, "run_test_cases", side_effect=[outage, outage, passed]) as run, \
+            patch.object(worker_tasks, "evaluate_cpp_code", return_value=(90, "feedback")):
+        original = db.session.get(Submission, sid)
+        submitted_at = original.submitted_at
+        with pytest.raises(RuntimeError, match="submission evaluation failed"):
+            worker_tasks.run_formal_submission_evaluation(sid)
+        assert (original.status, original.score, original.sandbox_status) == ("failed", None, "unavailable")
+        assert original.assignment.count == 0
+        assert original.ai_feedback == "feedback"
+        for expected in ("evaluated", "skipped"):
+            assert worker_tasks.evaluate_submission_async(
+                app, sid, title, run_inline=True, retry_failed=True,
+            ) == expected
+        assert run.call_count == 3
+        assert Submission.query.one().submitted_at == submitted_at
+        assert (original.score, original.sandbox_status) == (100, "passed")
+        assert original.assignment.count == original.user.submit_count == 1
+        assert SubmissionEvent.query.filter_by(submission_id=sid, event_type="evaluation_finished").count() == 2
+
+
+def test_inline_uses_test_results_on_ai_failure(app_with_submission, monkeypatch):
+    app, _, _ = app_with_submission
+    client = app.test_client()
+    client.post("/login", data={"username": "test-student", "password": "password"})
+    monkeypatch.setattr("tasks.ability_analysis.trigger_analysis_if_needed", lambda *a, **kw: True)
+    with app.app_context():
+        aid = Assignment.query.one().id
+    sandbox = {"status": "failed", "passed": 0, "total": 2, "details": [{"termination_reason": "timeout"}]}
+    with patch.object(worker_tasks, "run_test_cases", return_value=sandbox), \
+            patch("routes.api.evaluate_cpp_code", side_effect=RuntimeError("outage")):
+        response = client.post("/api/submit", json={"assignment_id": aid, "code": "int main(){return 0;}"})
+    assert response.status_code == 200
+    data = response.json["data"]
+    assert data["score"] == 0 and data["status"] == "evaluated"
+    page = client.get(f"/view_submission/{data['submission_id']}").get_data(as_text=True)
+    assert "测试成绩已保存" in page
+    assert "尚未被评分" not in page
+
+
+def test_compile_diagnostic_is_visible_and_escaped(app_with_submission, monkeypatch):
+    app, sid, _ = app_with_submission
+    monkeypatch.setattr("tasks.ability_analysis.trigger_analysis_if_needed", lambda *a, **kw: True)
+    sandbox = {"status": "compile_error", "passed": 0, "total": 2, "details": [],
+               "compile_error": "missing token <script>unsafe</script>"}
+    with app.app_context(), patch.object(worker_tasks, "run_test_cases", return_value=sandbox), \
+            patch.object(worker_tasks, "evaluate_cpp_code", side_effect=RuntimeError):
+        assert worker_tasks.run_formal_submission_evaluation(sid) == "evaluated"
+    client = app.test_client()
+    client.post("/login", data={"username": "test-student", "password": "password"})
+    page = client.get(f"/view_submission/{sid}").get_data(as_text=True)
+    assert "missing token &lt;script&gt;" in page
+    assert "<script>unsafe" not in page

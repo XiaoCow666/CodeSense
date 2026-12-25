@@ -274,7 +274,7 @@
                 <span class="submission-meta-label">得分:</span>
                 {% if submission.score is none %}
                 <span class="ms-1 badge bg-secondary fs-6">
-                    {% if submission.status == 'failed' %}评测失败{% else %}评测中{% endif %}
+                    {% if submission.sandbox_status == 'unavailable' or (submission.status == 'failed' and ai_review_status == 'failed') %}暂缓评分{% elif submission.status == 'failed' %}评测失败{% else %}评测中{% endif %}
                 </span>
                 {% else %}
                 {% set score = submission.score|submission_score(submission.submitted_at) %}
@@ -301,6 +301,11 @@
         <div class="code-container">{{ submission.code }}</div>
     </div>
 
+    {% if submission.score is not none and ai_review_status == 'failed' %}
+    <div class="alert alert-info" role="status">测试成绩已保存。AI 评价暂时无法生成。</div>
+    {% elif submission.score is not none and ai_review_status == 'pending' %}
+    <div class="alert alert-info" role="status">测试成绩已保存。AI 评价生成中，请稍后刷新查看。</div>
+    {% endif %}
     <!-- 大模型评估反馈部分 -->
     {% if submission.ai_feedback %}
     <div class="ai-feedback-section">
@@ -354,7 +359,7 @@
     </div>
     {% else %}
     <!-- 如果没有专门的AI评估建议但有常规反馈，也展示 -->
-    {% if submission.feedback and submission.feedback|length > 20 %}
+    {% if submission.feedback and submission.status == "evaluated" %}
     <div class="ai-feedback-section">
         <div class="ai-feedback-header">
             <i class="bi bi-chat-dots"></i>
@@ -389,12 +394,16 @@
         {% if submission.sandbox_status == 'unavailable' %}
         <div class="alert alert-secondary mb-0 border-0 shadow-sm">
             <i class="bi bi-info-circle-fill me-2 text-primary"></i>
-            <strong>测试环境未就绪</strong>：当前服务器系统未检测到 C++ 编译器（g++），无法执行代码测试。请联系系统管理员安装 MinGW 或配置环境变量。
-            <p class="mt-2 mb-0 small text-muted">提示：这不会影响您的大模型逻辑评估，系统已根据代码语义为您计算了基础分数。</p>
+            {% if submission.score is none %}
+            评测服务暂时无法运行测试用例，已保留本次提交。请联系教师在服务恢复后重评。
+            {% else %}
+            本次提交缺少有效的测试结果，请联系教师核对历史成绩。
+            {% endif %}
         </div>
         {% elif submission.sandbox_status == 'compile_error' %}
         <div class="alert alert-danger mb-0">
-            <i class="bi bi-x-octagon-fill me-2"></i><strong>代码编译失败</strong>，请检查语法错误。
+            <i class="bi bi-x-octagon-fill me-2"></i><strong>代码编译失败</strong>
+            {% if compile_message %}<pre class="mb-0 text-wrap">{{ compile_message[:2000] }}</pre>{% endif %}
         </div>
         {% elif submission.sandbox_detail %}
         {% set details = submission.sandbox_detail | from_json %}
@@ -462,7 +471,9 @@
 
         {% if submission.score is not none %}
         {% set score = submission.score|submission_score(submission.submitted_at) %}
-        {% if score >= 90 %}
+        {% if submission.sandbox_total and submission.sandbox_status != 'unavailable' %}
+        <div class="alert alert-info mt-4">本次通过 {{ submission.sandbox_passed }} / {{ submission.sandbox_total }} 个测试用例，成绩为 {{ score }} 分。AI 评价仅供学习参考。</div>
+        {% elif score >= 90 %}
         <div class="alert alert-success mt-4">
             <i class="bi bi-award-fill"></i> <strong>优秀 (90-100 分)：</strong>
             {% if session.get('usertype') == '学生' %}
@@ -508,6 +519,16 @@
             {% endif %}
         </div>
         {% endif %}
+        {% elif submission.status == 'failed' %}
+        <div class="alert alert-warning mt-4" role="status">
+            {% if submission.sandbox_status == 'unavailable' %}
+            测试未完成，本次暂缓评分。
+            {% elif ai_review_status == 'failed' %}
+            AI 评分未完成，已保留代码。请联系教师重评提交 #{{ submission.id }}。
+            {% else %}
+            后台评测未完成，已保留代码。请联系教师重评提交 #{{ submission.id }}。
+            {% endif %}
+        </div>
         {% else %}
         <div class="alert alert-info mt-4">
             <i class="bi bi-lightbulb"></i> <strong>提示：</strong> 该提交尚未被评分，请稍后再来查看评分结果。

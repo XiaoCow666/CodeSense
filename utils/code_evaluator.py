@@ -834,12 +834,21 @@ def evaluate_cpp_code(code_str, model=None, assignment_title=None, preview_only=
             else:
                 return 20, "大模型评估失败，请稍后重试"
     
+    # Formal production grading needs an actual evaluation, never a placeholder.
+    from flask import current_app, has_app_context
+    formal_production = (
+        not preview_only and not guidance_mode and has_app_context()
+        and current_app.config.get("CODESENSE_CONFIG_NAME") == "production"
+    )
+    if formal_production and not (use_llm_local and llm_evaluator):
+        raise RuntimeError("代码评分服务未配置")
+
     # 大模型结果优先，启发式结果作为兜底
     llm_weight = 0.9 if use_llm_local and cfg else 0
     heuristic_weight = 0.1 if use_llm_local and cfg else 1.0
     
     # 检查代码长度是否太短
-    if len(code_str.strip()) < 10:
+    if not formal_production and len(code_str.strip()) < 10:
         print("代码太短，无法进行有效评估")
         if guidance_mode:
             return 60, "您的代码太少，无法提供具体的编程指导。建议您先尝试编写更多代码，或者在问答区详细描述您的思路和遇到的问题。"

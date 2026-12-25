@@ -65,17 +65,29 @@ class AIEvaluator:
 
         from services.llm_client import SharedLLMClient
 
-        content = SharedLLMClient().chat(
-            messages=[
-                {"role": "system", "content": "你是编程教师。只返回合法 JSON 对象，不添加 Markdown。"},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.1,
-            max_tokens=1000,
-            provider=provider,
-            request_kind="submission",
-        )
-        return _parse_code_assessment(content)
+        from config import Config
+
+        messages = [
+            {"role": "system", "content": "你是编程教师。只返回合法 JSON 对象，不添加 Markdown。"},
+            {"role": "user", "content": prompt},
+        ]
+        client = SharedLLMClient()
+        for attempt in range(2):
+            content = client.chat(
+                messages=messages, temperature=0.1,
+                max_tokens=Config.SUBMISSION_AI_MAX_TOKENS,
+                provider=provider, request_kind="submission",
+            )
+            try:
+                return _parse_code_assessment(content)
+            except (ValueError, RuntimeError):
+                if attempt:
+                    raise
+                # A different prompt avoids replaying a malformed cached response.
+                messages = [*messages, {
+                    "role": "user",
+                    "content": "请重新输出完整 JSON，五项评分为数字，feedback 限 300 字，正确转义换行和引号。",
+                }]
 
     def format_assignment_text(self, raw_text: str) -> Generator[str, None, None]:
         """
