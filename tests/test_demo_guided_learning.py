@@ -55,6 +55,8 @@ class DemoGuidedLearningTestCase(unittest.TestCase):
                     'step_id': 1,
                     'type': 'fill',
                     'question': '填写返回值',
+                    'context_before': 'return ',
+                    'context_after': ';',
                     'correct_answer': '0',
                 }]),
                 difficulty_config=json.dumps({'feynman_rounds': 2}),
@@ -111,7 +113,8 @@ class DemoGuidedLearningTestCase(unittest.TestCase):
         self.assertTrue(payload['success'])
         self.assertEqual(payload['preset']['status'], 'ready')
         self.assertGreaterEqual(len(payload['preset']['key_steps']), 3)
-        self.assertGreaterEqual(len(payload['preset']['blocks']), 6)
+        self.assertNotIn('blocks', payload['preset'])
+        self.assertNotIn('reference_code', payload['preset'])
         self.assertGreaterEqual(len(payload['preset']['quiz_steps']), 3)
         self.assertTrue(payload['preset']['algorithm_summary'])
         self.assertEqual(payload['preset']['difficulty']['feynman_rounds'], 2)
@@ -252,8 +255,7 @@ class DemoGuidedLearningTestCase(unittest.TestCase):
             preset = AssignmentThinkingPreset.query.filter_by(
                 assignment_id=assignment_id,
             ).one()
-            preset.status = 'failed'
-            preset.quiz_steps = '[]'
+            preset.quiz_steps = '[{"step": "递归终止条件"}]'
             db.session.commit()
 
         with patch('utils.async_tasks.add_generate_preset_task') as queue_task:
@@ -266,6 +268,9 @@ class DemoGuidedLearningTestCase(unittest.TestCase):
         })
         self.assertEqual(start_response.status_code, 200)
         self.assertEqual(start_response.get_json()['preset']['status'], 'ready')
+        question = start_response.get_json()['preset']['quiz_steps'][1]
+        self.assertEqual(question['context_before'], 'if (')
+        self.assertEqual(question['context_after'], ') return;')
 
     def test_demo_tree_assignment_supports_quick_jump(self):
         run_id = self._login_demo()

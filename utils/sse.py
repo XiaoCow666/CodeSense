@@ -72,7 +72,6 @@ def sse_response(events: Iterable[str], *, on_unstarted_close: Optional[Callable
         headers={
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
-            "Connection": "keep-alive",
         },
     )
     if on_unstarted_close is not None:

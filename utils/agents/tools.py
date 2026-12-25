@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional
 
+from utils.guided_cpp import broken_decimal, check_submission_syntax, comparison_key, without_comments
 from .coverage import CoverageConfig, apply_coverage_assessment
 from .contracts import AgentRole, ToolCall, ToolResult
 from .memory import MemorySnapshot
@@ -653,7 +654,7 @@ def _generated_code_is_safe(context: ToolContext, buggy_code: str, bugs: List[An
     reference_code = context.reference_code.strip()
     if not buggy_code.strip() or not bugs or not all(_structured_bug(bug) for bug in bugs):
         return False
-    if reference_code and _semantic_code_key(buggy_code) == _semantic_code_key(reference_code):
+    if reference_code and comparison_key(buggy_code) == comparison_key(reference_code):
         return False
     return not any(
         sensitive in buggy_code
@@ -731,11 +732,6 @@ def _structured_bug(value: Any) -> bool:
     )
 
 
-def _semantic_code_key(value: str) -> str:
-    without_comments = re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", "", value)
-    return re.sub(r"\s+", "", without_comments).casefold()
-
-
 def _internal_artifact_strings(value: Any) -> List[str]:
     if isinstance(value, Mapping):
         return [item for nested in value.values() for item in _internal_artifact_strings(nested)]
@@ -783,56 +779,46 @@ def _default_buggy_code_generator(context: ToolContext) -> Mapping[str, Any]:
     )
 
 
+def _repair_key(code: str) -> tuple:
+    """Normalize a constant bound only for an explicitly declared int counter."""
+    tokens = list(comparison_key(code))
+    if re.search(r"(?m)^\s*#(?!\s*include\b)", code):
+        return tuple(tokens)
+    for i in range(len(tokens) - 10):
+        # for ( int i = 1 ; i <= 3 ; ... )  ->  i < 4
+        if (tokens[i:i+3] == ["for", "(", "int"]
+                and tokens[i+4] == "=" and re.fullmatch(r"[0-9]+", tokens[i+5])
+                and tokens[i+6:i+9] == [";", tokens[i+3], "<="]
+                and tokens[i+10] == ";" and re.fullmatch(r"0|[1-9][0-9]{0,9}", tokens[i+9])
+                and int(tokens[i+9]) < 2147483647):
+            tokens[i+8:i+10] = ["<", str(int(tokens[i+9]) + 1)]
+    return tuple(tokens)
+
+
 def _default_fix_evaluator(context: ToolContext, fixed_code: str) -> Dict[str, Any]:
     from utils.thinking_ai import evaluate_feynman_code_fix
 
     artifact = _latest_buggy_artifact(context)
     if artifact is None:
         raise ValueError("missing buggy attempt")
-    deterministic_confirmed = _deterministic_fix_confirms(
-        artifact["buggy_code"], fixed_code, artifact["bugs"], context.reference_code,
-    )
-    if deterministic_confirmed:
-        # The server reference and structured bug fixes are authoritative for
-        # the final gate; a model must not be able to reject an exact answer.
-        correct, feedback = True, "修复已通过确定性检查。"
-    else:
-        correct, feedback = evaluate_feynman_code_fix(
-            artifact["buggy_code"], fixed_code, artifact["bugs"], context.reference_code,
-        )
-    if correct and not deterministic_confirmed:
-        correct = False
-        feedback = "修复尚未通过确定性检查。"
+    original = artifact["buggy_code"]
+    submitted = without_comments(fixed_code).strip()
+    if not submitted or broken_decimal(submitted) or comparison_key(submitted) == comparison_key(original):
+        return {"correct": False}
+    full_program = re.search(r"\bmain\s*\(", submitted)
+    key = _repair_key if full_program else comparison_key
+    matches = bool(context.reference_code and key(submitted) == key(context.reference_code))
+    if full_program:
+        valid = check_submission_syntax(fixed_code, context.reference_code)
+        if valid is False:
+            return {"correct": False}
+        if valid is None and not matches:
+            raise RuntimeError("编译服务暂时不可用")
+        return {"correct": matches}
+    if matches:
+        return {"correct": True}
+    correct, feedback = evaluate_feynman_code_fix(original, submitted, artifact["bugs"], context.reference_code)
     return {"correct": correct, "feedback": feedback}
-
-
-def _deterministic_fix_confirms(
-    buggy_code: str,
-    fixed_code: str,
-    bugs: List[Any],
-    reference_code: str,
-) -> bool:
-    fixed_key = _semantic_code_key(fixed_code)
-    if not fixed_key or fixed_key == _semantic_code_key(buggy_code):
-        return False
-    reference_key = _semantic_code_key(reference_code)
-    if reference_key and fixed_key == reference_key:
-        return True
-    compact_fixed = re.sub(r"\s+", "", fixed_code).casefold()
-    for bug in bugs:
-        if not isinstance(bug, Mapping):
-            return False
-        corrections = [
-            str(bug.get(name) or "").strip()
-            for name in ("correct_version", "fix")
-        ]
-        corrections = [item for item in corrections if item]
-        if not corrections or not any(
-            re.sub(r"\s+", "", item).casefold() in compact_fixed
-            for item in corrections
-        ):
-            return False
-    return True
 
 
 def _latest_buggy_artifact(context: ToolContext) -> Optional[Dict[str, Any]]:

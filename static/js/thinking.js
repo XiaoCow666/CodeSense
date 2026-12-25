@@ -115,14 +115,27 @@
     }
 
     function refreshSessionLifecycle(options = {}) {
-        if (!state.sessionId) return Promise.resolve(null);
+        if (!state.sessionId) return startSession();
         if (lifecycleSyncPromise) return lifecycleSyncPromise;
 
+        const stageAtRequest = state.currentStage;
         lifecycleSyncPromise = fetchJSON(`/thinking/api/session/${state.sessionId}/status`, {
             method: 'GET',
-        }).then(data => {
+        }).then(async data => {
             const lifecycle = data && (data.session || data.session_lifecycle);
+            if (state.currentStage !== stageAtRequest) return lifecycle;
             applySessionLifecycle(lifecycle);
+            if (lifecycle?.status === 'completed') {
+                showCompletedSession();
+            } else if (lifecycle?.persisted_status === 'in_progress' && lifecycle.current_stage
+                    && Number(lifecycle.current_stage) !== state.currentStage) {
+                // Includes the reference route returning from stage three to two.
+                await startSession();
+            } else if (state.currentStage === 3 && lifecycle?.persisted_status === 'in_progress'
+                    && (options.announce || options.recoverForum)) {
+                // A lost reply can change the task without changing the stage number.
+                await reconcileForumHistory(null);
+            }
             if (options.announce) showNotification('状态已同步', 'info');
             return lifecycle;
         }).catch(error => {
@@ -172,6 +185,8 @@
         if (presetStatus !== 'ready') {
             if (presetStatus === 'generating') {
                 pollPresetStatus();
+            } else if (presetStatus === 'changed' && learningCapture) {
+                document.getElementById('restart-learning-attempt').disabled = false;
             }
             return;
         }
@@ -217,12 +232,13 @@
 
     function startSession() {
         setLoading(true);
-        fetchJSON('/thinking/api/start_session', {
+        return fetchJSON('/thinking/api/start_session', {
             method: 'POST',
             body: JSON.stringify({ assignment_id: state.assignmentId })
         }).then(data => {
             if (data.success) {
                 state.sessionId = data.session_id;
+                state.attemptId = data.attempt_id;
                 state.currentStage = data.current_stage;
                 learningCapture?.bindAttempt(data.attempt_id);
                 const restart = document.getElementById('restart-learning-attempt');
@@ -279,8 +295,7 @@
                 }
 
                 if (data.session_lifecycle?.status === 'completed') {
-                    initStage(4);
-                    if (state.timerInterval) clearInterval(state.timerInterval);
+                    showCompletedSession();
                 } else {
                     initStage(state.currentStage);
                 }
@@ -288,7 +303,10 @@
                 showError(data.error || '创建会话失败');
             }
         }).catch(err => {
-            showError('连接服务器失败: ' + err.message);
+            if (err.error_code === 'PRESET_CHANGED') {
+                document.getElementById('restart-learning-attempt')?.removeAttribute('disabled');
+            }
+            showError(err.message + '，可点击同步状态重试。');
         }).finally(() => setLoading(false));
     }
 
@@ -304,6 +322,11 @@
         document.querySelectorAll('.stage-section').forEach(s => s.classList.remove('active'));
         const target = document.getElementById(`stage-${stage}`);
         if (target) target.classList.add('active');
+        if (stage === 4) {
+            document.getElementById('right-panel').style.display = 'none';
+            document.getElementById('arena-mobile-tabs').style.setProperty('display', 'none', 'important');
+            document.getElementById('left-panel').classList.add('mobile-active');
+        }
 
         // Toggle code preview panel in right column for Stage 2
         const previewPanel = document.getElementById('stage2-preview-panel');
@@ -636,6 +659,7 @@
             body: JSON.stringify({
                 session_id: state.sessionId,
                 learning_path: learningPath,
+                quiz_version: state.preset?.quiz_version,
                 proposed_approach: cleanedApproach,
             }),
         }).then(data => {
@@ -667,7 +691,7 @@
             document.getElementById('adaptive-validation-card')?.scrollIntoView({
                 behavior: 'smooth', block: 'start'
             });
-        }).catch(error => showError(error.message))
+        }).catch(recoverQuizRequest)
           .finally(() => setLoading(false));
     }
 
@@ -740,13 +764,7 @@
         const questionsHeader = document.getElementById('guided-questions-header');
         const questionsContent = document.getElementById('guided-questions-content');
         const questionsIcon = document.getElementById('guided-questions-icon');
-        const questions = (state.preset && state.preset.guided_questions && state.preset.guided_questions.length > 0)
-            ? state.preset.guided_questions
-            : [
-                "本题需要设计几个循环？循环的截止条件是什么？",
-                "需要使用哪些辅助数据结构或变量（如数组、小根堆、指针等）？",
-                "输入数据的读取和输出结果的打印如何对应到算法流程中？"
-            ];
+        const questions = state.preset.guided_questions;
 
         if (questionsWrapper && questionsList) {
             questionsList.innerHTML = '';
@@ -775,26 +793,17 @@
         if (qaWrapper) {
             qaWrapper.innerHTML = '';
             const parsedAnswers = {};
+            const draftKey = quizDraftKey() + ':description';
+            let draft = null;
+            try { draft = JSON.parse(sessionStorage.getItem(draftKey)); } catch (_) {}
+
             
             if (state.isResumed && state.stage1Description) {
-                // Try parsing our format
-                questions.forEach((q, index) => {
-                    const qMarker = `【问题 ${index + 1}】：`;
-                    const nextQMarker = `【问题 ${index + 2}】：`;
-                    const startIdx = state.stage1Description.indexOf(qMarker);
-                    if (startIdx !== -1) {
-                        const ansMarker = "\n【回答】：";
-                        const ansStart = state.stage1Description.indexOf(ansMarker, startIdx);
-                        if (ansStart !== -1) {
-                            const valStart = ansStart + ansMarker.length;
-                            let endIdx = nextQMarker ? state.stage1Description.indexOf(nextQMarker, valStart) : -1;
-                            if (endIdx === -1) {
-                                endIdx = state.stage1Description.length;
-                            }
-                            parsedAnswers[index] = state.stage1Description.slice(valStart, endIdx).trim();
-                        }
-                    }
-                });
+                // Preserve the original question numbers even when answers are skipped.
+                for (const entry of state.stage1Description.split(/\n(?=【问题 \d+】)/)) {
+                    const match = entry.match(/^【问题 (\d+)】：[\s\S]*?\n【回答】：([\s\S]*)$/);
+                    if (match) parsedAnswers[Number(match[1]) - 1] = match[2].trim();
+                }
             }
 
             questions.forEach((q, i) => {
@@ -815,6 +824,7 @@
                 
                 const qTextarea = document.createElement('textarea');
                 qTextarea.className = 'description-textarea qa-answer-textarea';
+                qTextarea.required = true;
                 qTextarea.id = `qa-answer-${i}`;
                 qTextarea.dataset.questionIndex = i;
                 qTextarea.placeholder = `请输入你对问题 ${i + 1} 的思考回答...`;
@@ -834,6 +844,14 @@
                     // Fallback for legacy plain description
                     qTextarea.value = state.stage1Description;
                 }
+
+                if (Array.isArray(draft) && typeof draft[i] === 'string') {
+                    qTextarea.value = draft[i];
+                }
+                qTextarea.addEventListener('input', () => {
+                    const values = Array.from(qaWrapper.querySelectorAll('.qa-answer-textarea'), box => box.value);
+                    try { sessionStorage.setItem(draftKey, JSON.stringify(values)); } catch (_) {}
+                });
 
                 // Prevent Paste & Drop
                 qTextarea.addEventListener('paste', (e) => {
@@ -888,9 +906,9 @@
                 
                 let greeting = `哈罗！我是你的 AI 伴学助手。我们今天的任务是完成《${problemTitle}》。\n\n`;
                 if (state.preset && state.preset.algorithm_summary) {
-                    greeting += `我已为你准备好了这道题的标准算法步骤简述（见左侧「算法思路参考」）。\n\n为了帮你理清思路，请认真思考并逐一在左侧文本框内回答以下引导问题：\n`;
+                    greeting += `我已为你准备好了这道题的标准算法步骤简述（见左侧「算法思路参考」）。\n\n请逐题回答，暂时不确定的地方也可以写下你的想法。\n`;
                 } else {
-                    greeting += `为了帮你理清思路，请认真思考并逐一在左侧文本框内回答以下引导问题：\n`;
+                    greeting += `请逐题回答，暂时不确定的地方也可以写下你的想法。\n`;
                 }
                 
                 questions.forEach((q, i) => {
@@ -905,51 +923,21 @@
     }
 
     function submitDescription() {
+        if (state.isLoading || state.currentStage !== 1) return;
         const textareas = document.querySelectorAll('.qa-answer-textarea');
-        const questions = (state.preset && state.preset.guided_questions && state.preset.guided_questions.length > 0)
-            ? state.preset.guided_questions
-            : [
-                "本题需要设计几个循环？循环的截止条件是什么？",
-                "需要使用哪些辅助数据结构或变量（如数组、小根堆、指针等）？",
-                "输入数据的读取和输出结果的打印如何对应到算法流程中？"
-            ];
+        const questions = state.preset.guided_questions;
 
-        let answers = [];
-        let emptyIndex = -1;
-        let shortIndex = -1;
-
-        textareas.forEach((ta, idx) => {
-            const val = ta.value.trim();
-            answers.push({
-                question: questions[idx],
-                answer: val
-            });
-            if (!val) {
-                if (emptyIndex === -1) emptyIndex = idx;
-            } else if (val.length < 2) {
-                if (shortIndex === -1) shortIndex = idx;
+        const answers = [];
+        for (const [idx, question] of questions.entries()) {
+            const value = textareas[idx]?.value.trim();
+            if (!value) {
+                showNotification('请填写第 ' + (idx + 1) + ' 题的回答。', 'warning');
+                textareas[idx]?.focus();
+                return;
             }
-        });
-
-        if (emptyIndex !== -1) {
-            showNotification(`请填写问题 ${emptyIndex + 1} 的回答`, 'warning');
-            const targetTa = document.querySelector(`.qa-answer-textarea[data-question-index="${emptyIndex}"]`);
-            if (targetTa) targetTa.focus();
-            return;
+            answers.push('【问题 ' + (idx + 1) + '】：' + question + '\n【回答】：' + value);
         }
-
-        if (shortIndex !== -1) {
-            showNotification(`问题 ${shortIndex + 1} 的回答太短了，请至少输入2个字`, 'warning');
-            const targetTa = document.querySelector(`.qa-answer-textarea[data-question-index="${shortIndex}"]`);
-            if (targetTa) targetTa.focus();
-            return;
-        }
-
-        // Aggregate description
-        let aggregatedDescription = "";
-        answers.forEach((item, idx) => {
-            aggregatedDescription += `【问题 ${idx + 1}】：${item.question}\n【回答】：${item.answer}\n\n`;
-        });
+        const aggregatedDescription = answers.join('\n\n');
 
         // Set value of original (hidden) textarea so the rest of the code works
         const origTextarea = document.getElementById('description-input');
@@ -967,31 +955,35 @@
         textareas.forEach(ta => ta.disabled = true);
 
         setLoading(true);
+        const requestKey = quizDraftKey() + ':pending-description';
         fetchAIStream('/thinking/api/stage1/submit', {
             method: 'POST',
             body: JSON.stringify({
                 session_id: state.sessionId,
                 description: aggregatedDescription,
+                request_id: deliveryId(requestKey, 'description', aggregatedDescription),
+                quiz_version: state.preset.quiz_version,
                 track_hint_display: true
             })
         }).then(data => {
             if (data.success) {
+                confirmDelivery(requestKey);
                 state.stage1Score = data.score;
                 showScoreResult(data.score, data.feedback, data.passed);
 
                 if (data.passed) {
+                    try { sessionStorage.removeItem(quizDraftKey() + ':description'); } catch (_) {}
                     showNotification('🎉 思路描述通过！进入积木编程阶段', 'success');
-                    // 后端此刻已把会话推进到阶段二。同步一次生命周期，
-                    // 让“服务器观察时间/下一步”在切换时刷新，而不是停在
-                    // 会话创建时的快照（0分0秒、下一步指向阶段一）。
+                    initStage(2);
                     refreshSessionLifecycle({ announce: false }).catch(() => {});
-                    setTimeout(() => initStage(2), 1500);
                 } else {
                     // Proactively post AI Companion guidance
                     appendCompanionMessage(`我看到你的思路描述评判为 ${data.score}%，还差一点就达到通过标准啦！\n导师点评说："${data.feedback}"\n\n别灰心，你可以根据点评修改你的各个回答，然后重新提交。如果你修改有困难，可以随时在下方提问或者点击【请求提示】！`, 'ai');
                 }
+            } else {
+                return recoverQuizRequest(data);
             }
-        }).catch(err => showError(err.message))
+        }).catch(recoverQuizRequest)
           .finally(() => {
             setLoading(false);
             if (submitBtn) {
@@ -1017,13 +1009,7 @@
 
     function requestStage1Hint() {
         const textareas = document.querySelectorAll('.qa-answer-textarea');
-        const questions = (state.preset && state.preset.guided_questions && state.preset.guided_questions.length > 0)
-            ? state.preset.guided_questions
-            : [
-                "本题需要设计几个循环？循环的截止条件是什么？",
-                "需要使用哪些辅助数据结构或变量（如数组、小根堆、指针等）？",
-                "输入数据的读取和输出结果的打印如何对应到算法流程中？"
-            ];
+        const questions = state.preset.guided_questions;
 
         let aggregatedDescription = "";
         textareas.forEach((ta, idx) => {
@@ -1066,6 +1052,70 @@
     // ============================================================
     // Stage 2: Step-by-Step Quiz (Choice / Fill-in-the-Blank)
     // ============================================================
+    function quizDraftKey() {
+        return 'guided:quiz:' + [state.lifecycle?.student_id, state.assignmentId, state.attemptId,
+            state.sessionId, state.preset?.quiz_version].join(':');
+    }
+
+    function currentQuizAnswers(answers) {
+        const result = {};
+        for (const step of state.preset?.quiz_steps || []) {
+            const value = answers?.[step.step_id];
+            if (typeof value === 'string' && (step.type !== 'choice' || step.options.includes(value))) {
+                result[step.step_id] = value;
+            }
+        }
+        return result;
+    }
+
+    function recoverQuizRequest(error) {
+        if (error.error_code === 'QUIZ_CHANGED') {
+            showNotification('题目已更新，正在加载新题目。', 'warning');
+            return startSession();
+        }
+        if (error.error_code === 'STAGE1_NOT_ACTIVE' || error.error_code === 'STAGE2_NOT_ACTIVE') {
+            return startSession();
+        }
+        showError(error.feedback || error.message || '暂时无法核对，请重试。');
+        return refreshSessionLifecycle().catch(() => {});
+    }
+
+    // Preserve the request ID only while delivery is uncertain, including across a reload.
+    const pendingDeliveries = new Map();
+    function deliveryId(key, prefix, body) {
+        const payload = JSON.stringify(body);
+        let pending = pendingDeliveries.get(key);
+        if (!pending) {
+            try { pending = JSON.parse(sessionStorage.getItem(key)); } catch (_) {}
+        }
+        if (pending?.payload !== payload || !pending?.id) {
+            pending = { payload, id: newAgentRequestId(prefix) };
+            try { sessionStorage.setItem(key, JSON.stringify(pending)); } catch (_) {}
+        }
+        pendingDeliveries.set(key, pending);
+        return pending.id;
+    }
+
+    function confirmDelivery(key) {
+        pendingDeliveries.delete(key);
+        try { sessionStorage.removeItem(key); } catch (_) {}
+    }
+
+    function updateQuizAnswer(stepId, value) {
+        if (state.quizAnswers[stepId] === value) return;
+        state.quizAnswers[stepId] = value;
+        const card = document.getElementById('quiz-step-' + stepId);
+        card?.classList.remove('quiz-step-correct', 'quiz-step-wrong');
+        const feedback = document.getElementById('quiz-feedback-' + stepId);
+        if (feedback) {
+            feedback.textContent = '';
+            feedback.className = 'quiz-step-feedback';
+        }
+        try { sessionStorage.setItem(quizDraftKey(), JSON.stringify(state.quizAnswers)); } catch (_) {}
+        updateQuizPreview();
+        updateStage2AnswerProgress();
+    }
+
     function initStage2() {
         const stepLabel = document.getElementById('step-label-2');
         if (stepLabel) stepLabel.textContent = isAdaptiveLearningPath() ? '编程交卷' : '积木编程';
@@ -1107,11 +1157,15 @@
                 const savedAnswers = typeof state.stage2BlockOrder === 'string'
                     ? JSON.parse(state.stage2BlockOrder) : state.stage2BlockOrder;
                 if (savedAnswers && typeof savedAnswers === 'object' && !Array.isArray(savedAnswers)) {
-                    state.quizAnswers = savedAnswers;
+                    state.quizAnswers = currentQuizAnswers(savedAnswers);
                 }
             } catch(e) { /* ignore parse errors */ }
         }
 
+        try {
+            const draft = JSON.parse(sessionStorage.getItem(quizDraftKey()) || '{}');
+            Object.assign(state.quizAnswers, currentQuizAnswers(draft));
+        } catch (_) {}
         const container = document.getElementById('stage2-quiz-container');
         if (!container) return;
         container.innerHTML = '';
@@ -1183,7 +1237,7 @@
     }
 
     function onQuizAnswer(stepId, value, inputEl) {
-        state.quizAnswers[stepId] = value;
+        updateQuizAnswer(stepId, value);
         // Update visual selection state
         const card = document.getElementById(`quiz-step-${stepId}`);
         if (card) {
@@ -1194,14 +1248,10 @@
                 inputEl.closest('.quiz-choice-option').classList.add('selected');
             }
         }
-        updateQuizPreview();
-        updateStage2AnswerProgress();
     }
 
     function onQuizFillInput(stepId, value) {
-        state.quizAnswers[stepId] = value.trim();
-        updateQuizPreview();
-        updateStage2AnswerProgress();
+        updateQuizAnswer(stepId, value.trim());
     }
 
     function getNormalizedIndent(indent) {
@@ -1247,7 +1297,9 @@
                 if (answer) {
                     // 判题答案只保存在服务端。预览展示学生当前输入，
                     // 不依赖下发的 correct_answer/code_line。
-                    preview += indent + answer + '\n';
+                    const line = step.preview_as_note ? '// ' + answer
+                        : (step.context_before || '') + answer + (step.context_after || '');
+                    preview += indent + line + '\n';
                 } else {
                     preview += indent + `// Step ${step.step_id}: ???\n`;
                 }
@@ -1274,6 +1326,7 @@
     }
 
     function verifyQuiz() {
+        if (state.isLoading || state.currentStage !== 2) return;
         const quizSteps = state.preset.quiz_steps || [];
         const answers = state.quizAnswers || {};
 
@@ -1286,15 +1339,19 @@
             return;
         }
 
+        const submitted = currentQuizAnswers(answers);
+        const requestKey = quizDraftKey() + ':pending';
         setLoading(true);
         fetchAIStream('/thinking/api/stage2/verify', {
             method: 'POST',
             body: JSON.stringify({
                 session_id: state.sessionId,
-                block_order: state.quizAnswers,
-                quiz_answers: state.quizAnswers
+                quiz_version: state.preset.quiz_version,
+                quiz_answers: submitted,
+                request_id: deliveryId(requestKey, 'verify', submitted)
             })
         }).then(data => {
+            confirmDelivery(requestKey);
             if (data.success) {
                 const wrongSteps = data.wrong_steps || [];
                 const feedbackDetails = data.feedback_details || {};
@@ -1325,25 +1382,29 @@
                 if (data.passed) {
                     showNotification('\ud83c\udf89 \u606d\u559c\uff01\u6240\u6709\u7b54\u6848\u6b63\u786e\uff0c\u4ee3\u7801\u6784\u5efa\u6210\u529f\uff01', 'success');
                     applySessionLifecycle(data.session_lifecycle);
-                    state.currentStage = Number(data.current_stage) || state.currentStage;
+                    try { sessionStorage.removeItem(quizDraftKey()); } catch (_) {}
                     if (data.session_completed) {
                         appendCompanionMessage('太棒了！你的思路已经通过问答验证，程序构建也已完成，本次学习任务结束。', 'ai');
-                        state.currentStage = 4;
-                        setTimeout(() => initStage(4), 700);
+                        if (!showCompletedSession()) return startSession();
                         return;
                     }
                     appendCompanionMessage('\u592a\u68d2\u4e86\uff01\u4f60\u7684\u6240\u6709\u7b54\u6848\u90fd\u5b8c\u5168\u6b63\u786e\uff01\u7a0b\u5e8f\u5df2\u7ecf\u6210\u529f\u6784\u5efa\uff01\ud83d\udc4d\n\n\u73b0\u5728\u7cfb\u7edf\u4f1a\u4e3a\u4f60\u4fdd\u5b58\u8fdb\u5ea6\u5e76\u8fdb\u5165\u4e0b\u4e00\u9636\u6bb5\u3002', 'ai');
-                    setTimeout(() => {
-                        location.reload();
-                    }, 2000);
+                    // The verification response includes the persisted opening question.
+                    if (!data.stage3) return startSession();
+                    state.isResumed = true;
+                    state.forumHistory = sanitizePublicForumHistory(data.stage3.forum_history, { persisted: true });
+                    applyRestoredForumState(data.stage3.forum_state, data.stage3.user_goal);
+                    applySessionLifecycle(data.stage3.session_lifecycle);
+                    initStage(3);
                 } else {
                     showNotification(`\u6709 ${wrongSteps.length} \u9053\u6b65\u9aa4\u7684\u7b54\u6848\u4e0d\u6b63\u786e\uff0c\u8bf7\u6839\u636e\u63d0\u793a\u8fdb\u884c\u8c03\u657e`, 'warning');
                     appendCompanionMessage(`\u63d0\u793a\uff1a\u6709 ${wrongSteps.length} \u9053\u9898\u7684\u7b54\u6848\u8fd8\u4e0d\u5b8c\u5168\u6b63\u786e\u3002\u6211\u5728\u9519\u9898\u65c1\u6807\u6ce8\u4e86\u5177\u4f53\u7684\u4fee\u6539\u5efa\u8bae\uff0c\u8f66\u5bf9\u7167\u4fee\u6539\u3002\u5982\u679c\u8fd8\u6709\u7591\u95ee\uff0c\u53ef\u4ee5\u968f\u65f6\u95ee\u6211\u54e6\uff01`, 'ai');
                 }
             } else {
+                if (data.error_code) return recoverQuizRequest(data);
                 showNotification(data.feedback || '\u9a8c\u8bc1\u672a\u901a\u8fc7', 'warning');
             }
-        }).catch(err => showError(err.message))
+        }).catch(recoverQuizRequest)
           .finally(() => setLoading(false));
     }
 
@@ -1351,14 +1412,7 @@
         setLoading(true);
         appendCompanionMessage('\u6211\u5728\u6784\u5efa\u7a0b\u5e8f\u65f6\u9047\u5230\u56f0\u96be\uff0c\u8bf7\u7ed9\u6211\u4e00\u4e9b\u5f15\u5bfc\u63d0\u793a\u3002', 'student');
 
-        const quizSteps = state.preset.quiz_steps || [];
         const answers = state.quizAnswers || {};
-        const currentState = quizSteps.map(s => ({
-            step_id: s.step_id,
-            question: s.question,
-            answered: !!answers[s.step_id],
-            student_answer: answers[s.step_id] || null
-        }));
 
         let streamedHint = '';
         let hintPreview = null;
@@ -1366,8 +1420,8 @@
             method: 'POST',
             body: JSON.stringify({
                 session_id: state.sessionId,
-                current_blocks: Object.keys(answers),
-                quiz_state: currentState,
+                quiz_answers: currentQuizAnswers(answers),
+                quiz_version: state.preset.quiz_version,
                 track_hint_display: true
             })
         }, {
@@ -1386,7 +1440,7 @@
                 state.companionMessages.push({ role: 'user', content: '\u6211\u5728\u6784\u5efa\u7a0b\u5e8f\u65f6\u9047\u5230\u56f0\u96be\uff0c\u8bf7\u7ed9\u6211\u4e00\u4e9b\u5f15\u5bfc\u63d0\u793a\u3002' });
                 state.companionMessages.push({ role: 'assistant', content: hint });
             }
-        }).catch(err => showError(err.message))
+        }).catch(recoverQuizRequest)
           .finally(() => setLoading(false));
     }
 
@@ -1656,7 +1710,8 @@
         const replyToEventId = getPersistedForumReplyEventId();
         if (!message || state.isLoading || state.pendingForumRequestId) return;
 
-        const requestId = newAgentRequestId('forum');
+        const requestKey = quizDraftKey() + ':pending-forum:' + targetRole;
+        const requestId = deliveryId(requestKey, 'forum', { message, replyToEventId });
         const requestPayload = {
             session_id: state.sessionId,
             message: message,
@@ -1695,6 +1750,7 @@
             method: 'POST',
             body: JSON.stringify(requestPayload)
         }).then(data => {
+            confirmDelivery(requestKey);
             hideTypingIndicator(typingPanel);
             applyForumTurnPayload(data, {
                 requestId,
@@ -1709,7 +1765,13 @@
         }).catch(err => {
             hideTypingIndicator(typingPanel);
             removeForumEventsByRequestId(requestId);
+            if (input && !input.value) input.value = message;
             showError(err.message);
+            return refreshSessionLifecycle({ recoverForum: true }).catch(() => {}).finally(() => {
+                if (replyToEventId && state.currentStage === 3) {
+                    setForumReplyContext(findForumEventById(replyToEventId));
+                }
+            });
         }).finally(() => {
             state.pendingForumRequestId = null;
             updateForumComposerState();
@@ -1771,6 +1833,7 @@
             state.feynmanPhase = 'chat';
             updateForumComposerState();
             showError(err.message);
+            return refreshSessionLifecycle({ recoverForum: true }).catch(() => {});
         });
     }
 
@@ -1789,6 +1852,7 @@
                               data-hand-typed="true" autocomplete="off" autocapitalize="off" spellcheck="false"
                               style="font-family: var(--arena-mono); font-size: 13px;"
                               placeholder="你可以修改代码，或者用文字描述哪里有问题、应该怎么改..."></textarea>
+                    <div id="fix-feedback" role="status" aria-live="polite"></div>
                     <div style="margin-top: 12px; display: flex; gap: 10px;">
                         <button class="arena-btn arena-btn-primary" onclick="window.ThinkingArena.submitCodeFix()">
                             <i class="bi bi-check2-circle"></i> 提交修复
@@ -1803,6 +1867,15 @@
         const fixInput = document.getElementById('code-fix-input');
         if (fixInput) {
             fixInput.value = buggyCode;
+            try {
+                const draft = JSON.parse(sessionStorage.getItem(fixDraftKey()));
+                if (draft?.original === buggyCode && typeof draft.text === "string") fixInput.value = draft.text;
+            } catch (_) { /* Storage may be disabled. */ }
+            fixInput.addEventListener("input", () => {
+                try {
+                    sessionStorage.setItem(fixDraftKey(), JSON.stringify({ original: buggyCode, text: fixInput.value }));
+                } catch (_) { /* The live input still works. */ }
+            });
             bindHandTypedInput(fixInput);
             fixInput.classList.add('is-hand-typed-only');
             
@@ -1820,68 +1893,76 @@
         }
     }
 
-    function submitCodeFix() {
-        const fixInput = document.getElementById('code-fix-input');
-        const fixedCode = fixInput ? fixInput.value.trim() : '';
-
-        if (!fixedCode) {
-            showNotification('请修改代码或描述问题所在', 'warning');
-            return;
-        }
-
-        setLoading(true);
-        fetchAIStream('/thinking/api/stage3/fix_code', {
-            method: 'POST',
-            body: JSON.stringify({
-                session_id: state.sessionId,
-                fixed_code: fixedCode,
-                request_id: newAgentRequestId('fix')
-            })
-        }).then(data => {
-            applyForumUserGoal(data && data.user_goal);
-            if (data.success) {
-                if (data.correct) {
-                    state.feynmanPhase = 'completed';
-                    appendForumEvent({
-                        event_id: `local-fix-ok-${newAgentRequestId('fix-result')}`,
-                        event_type: 'agent_message',
-                        role: 'student_agent',
-                        source_role: 'student_agent',
-                        target_role: 'user',
-                        message_kind: 'agent_message',
-                        visibility: 'public',
-                        content: '哦！原来是这样！谢谢你帮我找出来了，我以后会注意的！🎉',
-                    });
-                    setTimeout(() => showCelebration(), 1000);
-                    completeSession();
-                } else {
-                    showNotification(data.feedback || '修复不太对，再看看？', 'warning');
-                    appendForumEvent({
-                        event_id: `local-fix-retry-${newAgentRequestId('fix-result')}`,
-                        event_type: 'agent_message',
-                        role: 'student_agent',
-                        source_role: 'student_agent',
-                        target_role: 'user',
-                        message_kind: 'agent_message',
-                        visibility: 'public',
-                        content: '嗯...我觉得好像还是不太对。你再帮我看看？' + (data.feedback ? '\n（' + data.feedback + '）' : ''),
-                    });
-                }
-            }
-        }).catch(err => showError(err.message))
-          .finally(() => setLoading(false));
+    function fixDraftKey() {
+        return `${forumComposerStorageKey()}:${state.lifecycle?.student_id}:fix`;
     }
 
-    function completeSession() {
+    async function submitCodeFix() {
+        if (state.isLoading || state.pendingForumRequestId || state.currentStage !== 3
+                || state.feynmanPhase !== 'code_review') return;
+        const input = document.getElementById('code-fix-input');
+        const feedback = document.getElementById('fix-feedback');
+        const fixedCode = input?.value.trim();
+        if (!fixedCode) {
+            feedback.textContent = '请修改代码或描述问题所在';
+            return;
+        }
+        setLoading(true);
+        input.readOnly = true;
+        feedback.textContent = '正在验证修复…';
+        try {
+            const requestKey = fixDraftKey() + ':pending';
+            const data = await fetchAIStream('/thinking/api/stage3/fix_code', {
+                method: 'POST',
+                body: JSON.stringify({
+                    session_id: state.sessionId,
+                    fixed_code: fixedCode,
+                    request_id: deliveryId(requestKey, 'fix', fixedCode),
+                    total_time_seconds: Math.floor((Date.now() - state.startTime) / 1000),
+                }),
+            });
+            confirmDelivery(requestKey);
+            applyForumUserGoal(data.user_goal);
+            applySessionLifecycle(data.session_lifecycle);
+            if (!data.success || typeof data.correct !== 'boolean') {
+                throw new Error(data.error_code === 'FIX_NOT_READY'
+                    ? '尚未满足修复条件，请先完成讲解并同步状态。'
+                    : '修复评估暂时不可用，内容已保留，请稍后重新提交。');
+            }
+            if (!data.correct) {
+                feedback.textContent = data.feedback || '修复尚未通过，请再检查代码。';
+                return;
+            }
+            if (!showCompletedSession(true)) throw new Error('尚未确认学习结果，请同步状态。');
+        } catch (error) {
+            // A missing final SSE event does not imply that the write failed.
+            await refreshSessionLifecycle().catch(() => {});
+            if (state.currentStage !== 4) {
+                feedback.textContent = error.message + ' 可同步状态或重试。';
+            }
+        } finally {
+            input.readOnly = false;
+            setLoading(false);
+        }
+    }
+
+    function showCompletedSession(celebrate = false) {
+        if (state.lifecycle?.status !== 'completed') return false;
+        if (state.currentStage === 4) return true;
+        state.feynmanPhase = 'completed';
+        clearInterval(state.timerInterval);
+        const elapsed = Number(state.lifecycle.elapsed_seconds) || 0;
+        displayTimer(elapsed);
+        initStage(4);
         learningCapture?.stop('stage_changed');
-        const elapsed = Math.floor((Date.now() - state.startTime) / 1000);
-        fetchJSON('/thinking/api/complete_session', {
-            method: 'POST',
-            body: JSON.stringify({
-                session_id: state.sessionId,
-                total_time_seconds: elapsed
-            })
-        });
+        const panel = document.getElementById('code-review-section');
+        panel.style.display = 'none';
+        panel.replaceChildren();
+        clearPersistedForumComposerState();
+        try { sessionStorage.removeItem(fixDraftKey()); } catch (_) {}
+        document.getElementById('stage-4')?.scrollIntoView({ block: 'nearest' });
+        if (celebrate) showCelebration();
+        return true;
     }
 
     // ============================================================
@@ -1996,6 +2077,12 @@
             );
             applyRestoredForumState(data.forum_state || null, data.user_goal || null);
             state.buggyCodeInfo = data.buggy_code_info || state.buggyCodeInfo;
+            if (state.currentStage === 3 && !isAdaptiveLearningPath()
+                    && data.buggy_code_info?.buggy_code && !document.getElementById('code-fix-input')) {
+                state.feynmanPhase = 'code_review';
+                state.buggyCode = data.buggy_code_info.buggy_code;
+                showCodeReviewPanel(state.buggyCode);
+            }
             renderForumFeed();
             restoreForumReplyContext();
             return persistedHistory;
@@ -2241,12 +2328,10 @@
             state.currentStage = 2;
             state.feynmanPhase = 'completed';
             showNotification('思路验证通过，接下来进入阶段二编程交卷', 'success');
-            setTimeout(() => {
-                initStage(2);
-                document.getElementById('adaptive-stage2-card')?.scrollIntoView({
-                    behavior: 'smooth', block: 'start'
-                });
-            }, 700);
+            initStage(2);
+            document.getElementById('adaptive-stage2-card')?.scrollIntoView({
+                behavior: 'smooth', block: 'start'
+            });
             return true;
         }
 
@@ -2254,7 +2339,8 @@
         state.feynmanPhase = 'completed';
         if (!alreadyCompleted) {
             showNotification('已达到学习互动要求，本次作业的引导学习已完成', 'success');
-            setTimeout(() => showCelebration(), 500);
+            applySessionLifecycle(payload.session_lifecycle);
+            showCompletedSession(true);
         }
         return true;
     }
@@ -2372,6 +2458,8 @@
             SESSION_LOCK_UNAVAILABLE: '当前会话正在处理中，请稍后再试。',
             STAGE3_NOT_ACTIVE: '当前会话还没有进入阶段 3，请刷新页面后再试。',
             STAGE3_UNAVAILABLE: '阶段 3 学习数据尚未准备好，请稍后再试。',
+            PRESET_CHANGED: '无法确认原复盘版本，请重新开始学习或联系教师。',
+            BUGGY_ATTEMPT_INVALID: '暂时无法生成有效的练习代码，已保留讲解进度。请重试或联系教师检查参考代码。',
             CLIENT_UNAVAILABLE: '老师暂时无法连接模型，请先继续整理自己的思路，稍后再试。',
             CLIENT_ERROR: '老师暂时无法生成回复，请稍后再试。',
         };
@@ -2582,12 +2670,12 @@
                 if (!input.dataset.learningPlaceholder) {
                     input.dataset.learningPlaceholder = input.getAttribute('placeholder') || '';
                 }
-                input.disabled = goal.status === 'complete';
+                input.disabled = goal.status === 'complete' || Boolean(state.pendingForumRequestId);
                 input.placeholder = goal.status === 'complete'
                     ? '本阶段学习任务已完成'
                     : input.dataset.learningPlaceholder;
             }
-            if (sendButton) sendButton.disabled = goal.status === 'complete';
+            if (sendButton) sendButton.disabled = goal.status === 'complete' || Boolean(state.pendingForumRequestId);
         });
         if (steps) {
             steps.innerHTML = '';
@@ -3307,7 +3395,7 @@
     }
 
     function showCelebration() {
-        const elapsed = Math.floor((Date.now() - state.startTime) / 1000);
+        const elapsed = Number(state.lifecycle?.elapsed_seconds) || 0;
         const minutes = Math.floor(elapsed / 60);
         const seconds = elapsed % 60;
 
@@ -3331,8 +3419,8 @@
 
     function setLoading(isLoading) {
         state.isLoading = isLoading;
-        document.querySelectorAll('.arena-btn-primary, .arena-btn-send').forEach(btn => {
-            btn.disabled = isLoading;
+        document.querySelectorAll('.arena-btn-primary, .arena-btn-send, #learning-path-selector button, #stage-2 .arena-btn-success, #stage-2 input, #stage-2 .arena-btn-outline').forEach(btn => {
+            btn.disabled = isLoading || (!state.sessionId && Boolean(btn.closest('#learning-path-selector')));
         });
     }
 
@@ -3345,49 +3433,66 @@
         }
         state.timerInterval = setInterval(() => {
             const elapsed = Math.floor((Date.now() - state.startTime) / 1000);
-            const m = String(Math.floor(elapsed / 60)).padStart(2, '0');
-            const s = String(elapsed % 60).padStart(2, '0');
-            const el = document.getElementById('arena-timer');
-            if (el) el.textContent = `${m}:${s}`;
+            displayTimer(elapsed);
         }, 1000);
+    }
+
+    function displayTimer(elapsed) {
+        const m = String(Math.floor(elapsed / 60)).padStart(2, '0');
+        const s = String(elapsed % 60).padStart(2, '0');
+        const el = document.getElementById('arena-timer');
+        if (el) el.textContent = `${m}:${s}`;
     }
 
     // ============================================================
     // Utilities
     // ============================================================
-    function fetchJSON(url, options = {}) {
-        return fetch(url, {
-            ...options,
-            headers: {
-                'Content-Type': 'application/json',
-                ...(options.headers || {})
+    async function timedRequest(timeout, operation) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeout);
+        try {
+            return await operation(controller.signal);
+        } catch (error) {
+            if (controller.signal.aborted) throw new Error('请求超时，请同步状态后重试。');
+            throw error;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    function fetchJSON(url, options = {}, timeout = 15000) {
+        return timedRequest(timeout, async signal => {
+            const res = await fetch(url, {
+                ...options, signal,
+                headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                const error = new Error(data.error || `HTTP ${res.status}`);
+                error.error_code = data.error_code;
+                throw error;
             }
-        }).then(res => {
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            return res.json();
+            return data;
         });
         renderForumProbeAction();
     }
 
     function fetchAIStream(url, options = {}, handlers = {}) {
-        if (typeof window.consumeSSE !== 'function') {
-            return fetchJSON(url, options);
-        }
-        let streamError = null;
-        const streamOptions = {
-            ...options,
-            headers: {
-                'Content-Type': 'application/json',
-                ...(options.headers || {})
-            }
-        };
-        return window.consumeSSE(url, streamOptions, {
-            ...handlers,
-            onError: event => {
-                streamError = new Error(event.message || event.error || '流式请求失败');
-                if (handlers.onError) handlers.onError(event);
-            }
-        }).then(data => {
+        const timeout = 120000;
+        if (typeof window.consumeSSE !== 'function') return fetchJSON(url, options, timeout);
+        return timedRequest(timeout, async signal => {
+            let streamError;
+            const data = await window.consumeSSE(url, {
+                ...options, signal,
+                headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+            }, {
+                ...handlers,
+                onError: event => {
+                    streamError = new Error(event.message || event.error || '流式请求失败');
+                    streamError.error_code = event.error_code;
+                    if (handlers.onError) handlers.onError(event);
+                },
+            });
             if (streamError) throw streamError;
             return data || {};
         });

@@ -17,6 +17,10 @@ from models import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 THINKING_JS = (PROJECT_ROOT / "static" / "js" / "thinking.js").read_text(encoding="utf-8")
+RETURN_QUIZ = json.dumps([{
+    "step_id": 1, "type": "fill", "question": "程序正常结束时返回什么？",
+    "context_before": "return ", "context_after": ";", "correct_answer": "0",
+}])
 
 
 @pytest.fixture
@@ -468,6 +472,28 @@ def test_start_session_restores_teacher_probe_intent_as_student_target(stage3_re
     }
 
 
+def test_changed_legacy_review_can_restart_with_valid_questions(stage3_restore_context):
+    app, client, session_id, assignment_id = stage3_restore_context
+    with app.app_context():
+        preset = AssignmentThinkingPreset.query.one()
+        preset.quiz_steps = RETURN_QUIZ
+        db.session.commit()
+
+    data = {"assignment_id": assignment_id}
+    response = client.post("/thinking/api/start_session", json=data)
+    assert response.status_code == 409 and response.json["error_code"] == "PRESET_CHANGED"
+    assert b'data-preset-status="changed"' in client.get(f"/thinking/{assignment_id}").data
+    attempt = client.post("/learning/attempts/ensure", json=data).json
+    restarted = client.post("/learning/attempts/restart", json={
+        **data, "attempt_id": attempt["attempt_id"], "request_id": "restart-changed",
+    })
+    assert restarted.status_code == 200
+    new_session = client.post("/thinking/api/start_session", json=data).json
+    assert new_session["current_stage"] == 1 and new_session["session_id"] != session_id
+    with app.app_context():
+        assert db.session.get(ThinkingSession, session_id).status == "abandoned"
+
+
 def test_start_session_returns_stable_empty_forum_restore_for_new_session(tmp_path, monkeypatch):
     database_path = tmp_path / "stage3_forum_restore_new.db"
     monkeypatch.setattr(_TestingConfig, "SQLALCHEMY_DATABASE_URI", f"sqlite:///{database_path}")
@@ -487,7 +513,7 @@ def test_start_session_returns_stable_empty_forum_restore_for_new_session(tmp_pa
             reference_code="int main() { return 0; }",
             key_steps=json.dumps(["输入", "循环边界", "输出"], ensure_ascii=False),
             difficulty_config=json.dumps({}, ensure_ascii=False),
-            quiz_steps='[{"step": "循环边界"}]',
+            quiz_steps=RETURN_QUIZ,
             status="ready",
         )
         db.session.add_all([student, assignment, preset])

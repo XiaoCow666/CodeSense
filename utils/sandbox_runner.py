@@ -522,6 +522,35 @@ def _run_bounded_process(
     }
 
 
+def check_cpp_syntax(source_code: str) -> bool | None:
+    """Use the bounded compiler runner without linking or running student code.
+
+    Return None for unavailable infrastructure, False for C++ diagnostics.
+    """
+    compiler = _find_compiler()
+    if not compiler:
+        return None
+    # Keep request credentials and application settings out of compiler processes.
+    env = {key: os.environ[key] for key in ("PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR")
+           if key in os.environ}
+    env["PATH"] = os.path.dirname(compiler) + os.pathsep + env.get("PATH", "")
+    try:
+        with tempfile.TemporaryDirectory() as work_dir:
+            result = _run_bounded_process(
+                [compiler, "-std=c++17", "-fsyntax-only", "-fmax-errors=1", "-x", "c++", "-"],
+                input_data=source_code, work_dir=work_dir, env=env, timeout=COMPILE_TIMEOUT,
+            )
+    except OSError:
+        return None
+    if result["reason"] or result["returncode"] not in (0, 1):
+        return None
+    if result["returncode"] == 0:
+        return True
+    if "fatal error:" in result["stderr"] or "error:" not in result["stderr"]:
+        return None
+    return False
+
+
 def compile_cpp(source_code: str, work_dir: str) -> Tuple[bool, str, str]:
     """
     编译 C++ 源码。

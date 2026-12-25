@@ -30,6 +30,7 @@ from utils.sse import sse_response
 GUIDED_STAGES = {1: "solution_description", 2: "block_programming", 3: "feynman"}
 STAGES = frozenset((*GUIDED_STAGES.values(), "coding"))
 INTERVAL_TIMEOUT = timedelta(seconds=45)
+FIX_CLAIM_TIMEOUT = timedelta(minutes=10)
 INTERVAL_END_REASONS = {"hidden", "idle", "leave", "stage_changed", "submitted"}
 
 
@@ -91,6 +92,23 @@ def _begin_sqlite_write():
         # Legacy sqlite3 transaction mode does not BEGIN before a SAVEPOINT.
         # Begin explicitly so releasing an insert's savepoint cannot commit the outer write.
         connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
+def lock_guided_session(session_id):
+    """Serialize the short write phase, including SQLite which ignores FOR UPDATE."""
+    _begin_sqlite_write()
+    return ThinkingSession.query.filter_by(id=session_id).populate_existing().with_for_update().first()
+
+
+def close_guided_intervals(session):
+    """Close the outgoing stage even if the browser never delivers its final beacon."""
+    if not session.attempt_id:
+        return
+    now = datetime.utcnow()
+    close_expired_intervals(session.attempt_id, now=now)
+    LearningStageInterval.query.filter_by(
+        attempt_id=session.attempt_id, stage=GUIDED_STAGES[session.current_stage], ended_at=None,
+    ).update({'ended_at': now, 'end_reason': 'stage_changed'}, synchronize_session='fetch')
 
 
 def _case_snapshot(case):
@@ -464,6 +482,19 @@ def start_ai_turn(
     if isinstance(stage, int):
         stage = GUIDED_STAGES.get(stage)
     lookup = AIChatTurn.query.filter_by(student_id=student_id, conversation_id=conversation_id, request_id=request_id)
+    # get_attempt holds the attempt write lock. Only one repair can own
+    # evaluation, even when two tabs send different request IDs.
+    if channel == "feynman_fix" and attempt is not None:
+        pending = AIChatTurn.query.filter_by(attempt_id=attempt.id, channel=channel, status="generating")
+        # A worker that exits mid-request cannot release its claim. Allow a
+        # fresh request after the evaluation budget has long since expired.
+        for stale in pending.filter(AIChatTurn.asked_at < datetime.utcnow() - FIX_CLAIM_TIMEOUT).all():
+            finish_ai_turn(stale.id, status="failed")
+        if pending.filter(AIChatTurn.request_id != request_id).first():
+            raise LearningCaptureConflict("代码修复正在评估，请稍后同步状态")
+        session = ThinkingSession.query.filter_by(attempt_id=attempt.id).populate_existing().first()
+        if session and session.status != "in_progress":
+            raise LearningCaptureConflict("学习会话已结束，请同步状态")
     row = AIChatTurn(
         student_id=student_id, attempt_id=attempt.id if attempt else None, channel=channel, stage=stage,
         code_version_id=version.id if version else None, question=question, conversation_id=conversation_id,
@@ -503,7 +534,7 @@ def finish_ai_turn(turn_id, *, response=None, status="completed", interrupted_be
     if status not in ("completed", "interrupted", "failed"):
         raise ValueError("对话状态无效")
     _begin_sqlite_write()
-    turn = AIChatTurn.query.filter_by(id=turn_id).with_for_update().first()
+    turn = AIChatTurn.query.filter_by(id=turn_id).populate_existing().with_for_update().first()
     if turn is not None and turn.status == "generating":
         if interrupted_before_stream_start:
             context = json.loads(turn.context_json or "{}")

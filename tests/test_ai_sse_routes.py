@@ -348,9 +348,14 @@ def test_stage1_structured_result_uses_same_sse_envelope(ai_sse_context, monkeyp
         lambda *_args, **_kwargs: (86, "思路清晰"),
     )
 
+    app = ai_sse_context[0]
+    with app.app_context():
+        questions = thinking_routes._stage1_questions(AssignmentThinkingPreset.query.one())
+    description = "\n\n".join(f"【问题 {idx}】：{q}\n【回答】：{answer}"
+                              for idx, (q, answer) in enumerate(zip(questions, ["一次循环", "变量", "输出结果"]), 1))
     response = client.post(
         "/thinking/api/stage1/submit",
-        json={"session_id": session_id, "description": "先读取数据，再循环处理，最后输出结果。"},
+        json={"session_id": session_id, "description": description},
         headers={"Accept": "text/event-stream"},
     )
     assert response.status_code == 200

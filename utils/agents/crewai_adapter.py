@@ -340,7 +340,7 @@ def build_stage3_decision_model(*, client: Any = None) -> Any:
     framework = os.environ.get("STAGE3_AGENT_FRAMEWORK", "native").strip().lower()
     max_tokens = _stage3_max_tokens()
     if framework not in {"crewai", "crew-ai", "crew_ai"}:
-        return StructuredDecisionModel(client=client, max_tokens=max_tokens)
+        return StructuredDecisionModel(client=client, max_tokens=max_tokens, request_kind="stage3")
     try:
         return CrewAIDecisionModel(client=client, max_tokens=max_tokens)
     except Exception as exc:
@@ -350,7 +350,7 @@ def build_stage3_decision_model(*, client: Any = None) -> Any:
             "STAGE3_AGENT_FRAMEWORK=crewai but CrewAI is unavailable; using native model (%s)",
             type(exc).__name__,
         )
-        return StructuredDecisionModel(client=client, max_tokens=max_tokens)
+        return StructuredDecisionModel(client=client, max_tokens=max_tokens, request_kind="stage3")
 
 
 __all__ = [

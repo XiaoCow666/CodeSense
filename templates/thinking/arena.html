@@ -93,10 +93,13 @@
         <i class="bi bi-gear-wide-connected"></i>
         <h3>AI正在为这道题准备学习数据...</h3>
         <p>这通常需要10-30秒，请稍候。数据准备好后会自动开始。</p>
+        {% elif preset_status == 'changed' %}
+        <h3>学习数据已更新</h3>
+        <p>无法确认原复盘使用的题目版本。请联系教师核对，或点击“重新开始”使用最新题目。</p>
         {% elif preset_status == 'failed' %}
         <i class="bi bi-exclamation-triangle" style="animation: none; color: var(--arena-danger);"></i>
-        <h3>学习数据生成失败</h3>
-        <p>可能由于大模型连接超时，请联系作业负责教师重新生成。</p>
+        <h3>学习数据不完整或生成失败</h3>
+        <p>请联系作业负责教师重新生成，完成后刷新页面继续学习。</p>
         {% if is_demo_experience %}
         <button class="arena-btn arena-btn-primary" style="margin-top: 16px;" onclick="retryGeneratePreset()">
             <i class="bi bi-arrow-clockwise"></i> 重新尝试生成
@@ -143,7 +146,7 @@
                                 <span class="learning-path-badge">路线 1→2→3</span>
                                 <h5>我现在还没有思路</h5>
                                 <p>从思路梳理开始，再完成程序构建，最后通过费曼问答巩固理解。</p>
-                                <button type="button" class="arena-btn arena-btn-primary" id="learning-path-guided">
+                                <button type="button" class="arena-btn arena-btn-primary" id="learning-path-guided" disabled>
                                     从第一阶段开始
                                 </button>
                             </article>
@@ -151,7 +154,7 @@
                                 <span class="learning-path-badge">路线 3→2</span>
                                 <h5>采用系统推荐思路</h5>
                                 <div class="learning-path-reference" id="learning-path-reference">正在读取本题推荐思路…</div>
-                                <button type="button" class="arena-btn arena-btn-success" id="learning-path-reference-button">
+                                <button type="button" class="arena-btn arena-btn-success" id="learning-path-reference-button" disabled>
                                     用这条思路先去问答验证
                                 </button>
                             </article>
@@ -161,7 +164,7 @@
                                 <p>写下你的方法后直接进入代码编辑器；提交代码评分达到 60 分即可过关。</p>
                                 <textarea id="learning-path-custom-input" class="learning-path-custom-input"
                                           maxlength="10000" placeholder="请说明你的核心做法（至少5个字）"></textarea>
-                                <button type="button" class="arena-btn arena-btn-outline" id="learning-path-custom-button">
+                                <button type="button" class="arena-btn arena-btn-outline" id="learning-path-custom-button" disabled>
                                     进入代码编辑器
                                 </button>
                             </article>
@@ -183,7 +186,7 @@
                     <!-- 引导语 -->
                     <div class="stage1-instruction" id="stage1-instruction" style="display: none;">
                         <i class="bi bi-chat-left-dots-fill" style="color: #2563eb;"></i>
-                        <span>为了确保你真正理解这道题的算法逻辑，请认真思考并回答以下引导问题：</span>
+                        <span>请用自己的话回答每一道引导问题。</span>
                     </div>
 
                     <!-- 思考引导问题面板 -->
@@ -201,8 +204,8 @@
 
                     <div class="stage1-answer-toolbar">
                         <div>
-                            <strong>逐题作答</strong>
-                            <span>用自己的话写出思考过程，提交后会立即检查关键点。</span>
+                            <strong>说说你的思路</strong>
+                            <span>每题都要填写。用自己的话说说思路，不确定的地方也可以写下来。</span>
                         </div>
                         <span class="stage1-answer-progress" id="stage1-answer-progress">0/0 已填写</span>
                     </div>
@@ -481,6 +484,10 @@
         const tabRightBtn = document.getElementById('mobile-tab-right-btn');
 
         const stageObserver = new MutationObserver(() => {
+            if (document.getElementById('stage-4').classList.contains('active')) {
+                resetMobileTabs();
+                return;
+            }
             const stage2 = document.getElementById('stage-2');
             const stage3 = document.getElementById('stage-3');
             const companionPanel = document.getElementById('ai-companion-panel');

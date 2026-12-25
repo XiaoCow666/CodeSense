@@ -698,3 +698,71 @@ def test_partial_assessment_is_promoted_when_user_explanation_covers_the_probe()
 
     assert result.ok is True
     assert result.state_patch["concept_coverage"][0]["status"] == "covered"
+
+
+def test_repair_checks_whole_program_and_grounded_explanation(monkeypatch):
+    from utils import thinking_ai
+    from utils.agents.tools import _default_fix_evaluator
+    context = ready_fix_context()
+    context.reference_code = "int main(){int n=3;for(int i=0;i<n;i++){}return 0;}"
+    buggy = context.reference_code.replace("i<n", "i<=n")
+    context.memory.code_artifact_index["review"] = {"artifact": {
+        "buggy_code": buggy, "bugs": [{"description": "越界", "correct_version": "i<n"}],
+    }}
+    assert _default_fix_evaluator(context, buggy.replace("i<=n", "n>i"))["correct"]
+    assert not _default_fix_evaluator(context, buggy + " /* i<n */")["correct"]
+
+    class Model:
+        response = '{"correct":false,"feedback":"仍有错误"}'
+
+        def is_available(self):
+            return True
+
+        def chat(self, *args, **kwargs):
+            return self.response
+
+    monkeypatch.setattr(thinking_ai, "SharedLLMClient", Model)
+    assert not _default_fix_evaluator(context, buggy.replace("n=3", "n=4") + " /* i<n */")["correct"]
+    text = "将循环上界改为严格小于 n，避免访问下标 n。"
+    Model.response = '{"correct":true,"feedback":"通过","evidence":["严格小于 n"]}'
+    assert _default_fix_evaluator(context, text)["correct"]
+    with pytest.raises(RuntimeError, match="证据"):
+        _default_fix_evaluator(context, "我改好了")
+
+
+@pytest.mark.parametrize("prefix", [
+    "// i <= 3\n", "/* x == y */\n", 'const char* s = "x == y";\n',
+    'const char* s = R"tag(x == y)tag";\n', "const char op = '=';\n",
+])
+def test_offline_mutation_preserves_non_code(prefix):
+    from utils.thinking_ai import _deterministic_buggy_attempt
+
+    source = prefix + "int main(){for(int i=0;i<=3;++i){}return 0;}"
+    result = _deterministic_buggy_attempt(source)
+    assert result["buggy_code"] == source.replace("i<=3", "i<3")
+    assert result["bugs"][0]["correct_version"] == "<="
+
+
+def test_no_real_mutation_preserves_review_state(monkeypatch):
+    from utils.thinking_ai import SharedLLMClient
+
+    monkeypatch.setattr(SharedLLMClient, "is_available", lambda self: False)
+    context = fake_tool_context(AgentRole.STUDENT_AGENT)
+    context.reference_code = "// only == in a comment"
+    result = build_feynman_tool_registry().execute(
+        AgentRole.STUDENT_AGENT, ToolCall("generate", "generate_buggy_attempt", {}), context,
+    )
+    assert not result.ok and result.error_code == "BUGGY_ATTEMPT_INVALID"
+    assert not result.state_patch
+
+
+def test_decimal_and_compiler_failure_do_not_pass_review(monkeypatch):
+    from utils.agents.tools import _default_fix_evaluator
+
+    context = ready_fix_context()
+    context.reference_code = "int main(){double sum=1.5;return 0;}"
+    bad = context.reference_code.replace("1.5", "1 . 5")
+    assert not _default_fix_evaluator(context, bad)["correct"]
+    monkeypatch.setattr("utils.sandbox_runner.check_cpp_syntax", lambda code: None)
+    with pytest.raises(RuntimeError, match="编译服务"):
+        _default_fix_evaluator(context, "int main(){double sum=1.5;return 1;}")

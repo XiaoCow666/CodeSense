@@ -178,13 +178,17 @@
 
             if (!response.ok) {
                 let message = `请求失败: HTTP ${response.status}`;
+                let errorCode;
                 try {
                     const body = await response.json();
                     message = body.message || body.error || message;
+                    errorCode = body.error_code;
                 } catch (_) {
                     // Keep the HTTP status when the server did not return JSON.
                 }
-                throw new Error(message);
+                const error = new Error(message);
+                error.error_code = errorCode;
+                throw error;
             }
             if (!response.body || !response.body.getReader) {
                 throw new Error('浏览器不支持流式响应');

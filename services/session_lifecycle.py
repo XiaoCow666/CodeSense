@@ -142,20 +142,17 @@ def _stage_progress(session, lifecycle_status):
     learning_path = str(getattr(session, "learning_path", "") or "").strip()
     adaptive_path = learning_path == "reference_32"
     direct_code_path = learning_path == "custom_32"
-    stage1_done = bool(
-        getattr(session, "stage1_description", None)
-        or getattr(session, "stage1_score", None) is not None
-        or (not adaptive_path and current_stage >= 2)
-    )
-    stage2_done = bool(getattr(session, "stage2_completed", False))
-    stage3_done = bool(getattr(session, "stage3_completed", False) or lifecycle_status == "completed")
-    completed = [stage1_done, stage2_done, stage3_done]
+    # A saved answer (including a zero score) is evidence of an attempt, not a pass.
+    visible_stages = (2,) if direct_code_path else (3, 2) if adaptive_path else (1, 2, 3)
+    completed = {
+        1: current_stage >= 2,
+        2: bool(getattr(session, "stage2_completed", False)),
+        3: bool(getattr(session, "stage3_completed", False)),
+    }
     if lifecycle_status == "completed":
         progress_percent = 100
-    elif direct_code_path:
-        progress_percent = 100 if stage2_done else 0
     else:
-        progress_percent = round(sum(completed) / 3 * 100)
+        progress_percent = round(sum(completed[n] for n in visible_stages) * 100 / len(visible_stages))
 
     labels = {
         1: "阶段一：描述思路",
@@ -181,13 +178,12 @@ def _stage_progress(session, lifecycle_status):
         next_action = next_actions[current_stage]
 
     stage_rows = []
-    visible_stages = (2,) if direct_code_path else tuple(labels)
     for number in visible_stages:
         label = labels[number]
         stage_rows.append({
             "stage": number,
             "label": label,
-            "status": "completed" if completed[number - 1] else (
+            "status": "completed" if completed[number] else (
                 "current" if number == current_stage else "upcoming"
             ),
         })
@@ -198,7 +194,7 @@ def _stage_progress(session, lifecycle_status):
         "next_action": next_action,
         "stages": stage_rows,
         "learning_path": learning_path or "undecided",
-        "stage_order": [3, 2] if adaptive_path else [2] if direct_code_path else [1, 2, 3],
+        "stage_order": list(visible_stages),
     }
 
 
