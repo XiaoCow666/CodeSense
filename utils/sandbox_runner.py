@@ -73,6 +73,9 @@ def _local_execution_enabled(explicit_value=None) -> bool:
         or os.environ.get('FLASK_CONFIG')
         or 'development'
     ).strip().lower()
+    flag = os.environ.get('LOCAL_CODE_EXECUTION_ENABLED')
+    if flag is not None and flag.strip().lower() not in {'1', 'true', 'yes', 'y', 'on'}:
+        return False
     return config_name not in {'production', 'prod'}
 
 
@@ -527,15 +530,14 @@ def check_cpp_syntax(source_code: str) -> bool | None:
 
     Return None for unavailable infrastructure, False for C++ diagnostics.
     """
+    if not _local_execution_enabled():
+        return None
     compiler = _find_compiler()
     if not compiler:
         return None
-    # Keep request credentials and application settings out of compiler processes.
-    env = {key: os.environ[key] for key in ("PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR")
-           if key in os.environ}
-    env["PATH"] = os.path.dirname(compiler) + os.pathsep + env.get("PATH", "")
     try:
         with tempfile.TemporaryDirectory() as work_dir:
+            env = _sandbox_environment(work_dir, compiler)
             result = _run_bounded_process(
                 [compiler, "-std=c++17", "-fsyntax-only", "-fmax-errors=1", "-x", "c++", "-"],
                 input_data=source_code, work_dir=work_dir, env=env, timeout=COMPILE_TIMEOUT,
