@@ -10,7 +10,7 @@ from typing import List, Dict, Optional, Tuple
 
 from services.llm_client import SharedLLMClient, chat_time_budget
 from services.thinking_preset import checkpoints, quiz_items
-from utils.guided_cpp import code_spans, comparison_key
+from utils.guided_cpp import code_spans, comparison_key, matches_reference
 
 
 # ============================================================
@@ -245,7 +245,7 @@ def generate_preset(assignment_title: str, assignment_description: str) -> Dict:
 只返回 JSON 数组，每题包含 step_id、type、question、correct_answer、code_line、indent、part_name、explanation。
 step_id 从 1 递增，indent 为缩进层数，题干与解析各一句。code_line 必须从参考代码复制。
 - choice：options 包含正确答案和 1~2 个干扰项，correct_answer 和 code_line 都等于正确选项。
-- fill_blank：context_before + correct_answer + context_after 必须原样还原 code_line。上下文只含当前语句；填整行时两段上下文均为空。可提供简短 blank_hint。
+- fill_blank：优先让学生填写整条语句，correct_answer 与 code_line 完全相同，两段上下文留空。只有题干明确要求补某个局部时，context_before + correct_answer + context_after 才拆成三段，并且拼接后必须原样还原 code_line。
 - part_header、part_footer 只在同一函数的首题提供。省略无关字段，不要输出代码围栏或额外说明。
 
 期望输出：
@@ -269,7 +269,7 @@ step_id 从 1 递增，indent 为缩进层数，题干与解析各一句。code_
     if not quiz_response:
         raise RuntimeError("AI 暂未返回阶段二题目，请稍后重试")
     try:
-        result['quiz_steps'] = quiz_items(_parse_json_array(quiz_response), reference_code)
+        result['quiz_steps'] = _generated_quiz_items(quiz_response, reference_code)
     except ValueError as error:
         corrected = client.chat(
             quiz_messages + [{"role": "user", "content": f"前一次输出未通过校验：{error}。请重新输出完整 JSON 数组，并逐题核对答案和参考代码。"}],
@@ -277,7 +277,7 @@ step_id 从 1 递增，indent 为缩进层数，题干与解析各一句。code_
         )
         if not corrected:
             raise RuntimeError("AI 暂未返回修正后的阶段二题目，请稍后重试") from error
-        result['quiz_steps'] = quiz_items(_parse_json_array(corrected), reference_code)
+        result['quiz_steps'] = _generated_quiz_items(corrected, reference_code)
 
     # 从 quiz_steps 反向生成兼容的 code_blocks 和 noise_blocks 数据（向后兼容）
     code_blocks = []
@@ -1200,6 +1200,26 @@ def evaluate_feynman_code_fix(buggy_code: str, fixed_code: str,
 # ============================================================
 # 辅助函数
 # ============================================================
+
+def _generated_quiz_items(response, reference_code):
+    steps = _parse_json_array(response)
+    for step in steps:
+        if not isinstance(step, dict) or step.get('type') != 'fill_blank':
+            continue
+        line = step.get('code_line')
+        before = step.get('context_before') or ''
+        after = step.get('context_after') or ''
+        if (not all(isinstance(part, str) for part in (line, before, after))
+                or not (before or after)
+                or not line.startswith(before) or not line.endswith(after)
+                or len(before) + len(after) >= len(line)
+                or not matches_reference(line, reference_code)):
+            continue
+        answer = line[len(before):len(line) - len(after)]
+        if answer.strip():
+            step['correct_answer'] = answer
+    return quiz_items(steps, reference_code)
+
 
 def _parse_json_array(text: str, default: list = None) -> list:
     """从AI响应中安全提取JSON数组"""
