@@ -19,7 +19,15 @@
 - AI 功能至少配置 ZHIPU_API_KEY 或 OPENAI_API_KEY；不配置时基础页面仍可启动，但 AI 功能不可用；
 - 密码找回邮件需要配置 MAIL_SERVER、MAIL_PORT、MAIL_USERNAME、MAIL_PASSWORD 和 MAIL_DEFAULT_SENDER；未配置邮件时，管理员仍可生成一次性重置链接；
 - 生产 HTTPS 必须使用 SECURE_COOKIES=true；Nginx → Gunicorn 拓扑使用 TRUST_PROXY_HEADERS=true 和 PROXY_FIX_HOPS=1；
-- 学生提交的 C++ 代码只经过应用层限制，当前实现不是完整的 OS 级恶意代码隔离。生产配置默认 `LOCAL_CODE_EXECUTION_ENABLED=false`，公网部署必须先补充独立容器/虚拟机、低权限账户、网络限制和资源配额，再在该隔离评测进程中显式开启；不要在 Web 或普通 worker 主机上开启。
+- 生产环境保持 `LOCAL_CODE_EXECUTION_ENABLED=false`。在隔离的判题进程中配置下面的容器执行器。未配置可用执行器时，有用例的 C/C++ 提交暂缓评分，AI 评价不能代替测试成绩。
+
+### 判题配置与失败恢复
+
+1. 使用独立低权限 Linux 账户运行 RQ 提交评测 worker。确保该账户能运行 `/usr/bin/podman`（rootless），支持 cgroup v2 资源限额、容器超时和可执行文件挂载。临时目录需允许执行。Web 和 worker 共享队列和正式数据库配置，学生程序不接收这些配置。
+2. 在评测账户下预置经审核的本地镜像，包含 `/bin/sh`、`g++`、`cat`、C++17 头文件及运行库。用 `podman image inspect --format '{{.Id}}' 镜像名` 取得完整 64 位十六进制镜像 ID，配置 worker 的 `SUBMISSION_JUDGE_IMAGE` 并重启。程序仅使用本地镜像，容器禁网，每个用例单独运行。启用镜像后启动失败不会回退到宿主机编译。
+3. 生产继续配置 `ZHIPU_API_KEY` 和相应模型。`SUBMISSION_AI_MAX_TOKENS` 控制分项 JSON 输出预算，默认 4096。无需把本地联调密钥复制到生产。
+4. 先在预发布环境核对正确、部分通过、编译错误、超时、AI 不可用和容器不可用的结果。确认评测账户有实际运行权限，按用例数量为 `SUBMISSION_EVALUATION_JOB_TIMEOUT` 留足编译、容器启动和 AI 处理时间。
+5. 经教师确认当前测试用例适用于历史提交后，在相同评测账户和应用环境下执行 `python -m tasks.regrade_submission 提交编号`。仅处理状态为 `failed` 且尚无成绩的单条记录，保留原提交时间、代码和历史事件。已评分或正在评测的记录会跳过。该命令默认加载生产配置，测试时明确指定 `CODESENSE_CONFIG=testing` 并使用独立测试数据库。
 
 ## 2. 首次部署
 

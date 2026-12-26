@@ -99,6 +99,8 @@ class Config(object):
     # Formal-account submission evaluation can be moved to an external RQ
     # worker.  The in-process path remains the default until deployment is
     # reviewed; demo runs always keep their temporary-database thread path.
+    SUBMISSION_AI_MAX_TOKENS = _env_int('SUBMISSION_AI_MAX_TOKENS', 4096, minimum=512, maximum=16384)
+    SUBMISSION_JUDGE_IMAGE = os.environ.get('SUBMISSION_JUDGE_IMAGE', '').strip()
     SUBMISSION_EVALUATION_QUEUE_BACKEND = os.environ.get(
         'SUBMISSION_EVALUATION_QUEUE_BACKEND', 'thread'
     ).strip().lower()

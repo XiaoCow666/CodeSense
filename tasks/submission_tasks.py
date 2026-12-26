@@ -15,6 +15,7 @@ from models import Assignment, Submission, SystemLog, TestCase as TC, User, db
 from services.demo_database import activate_demo_run, is_active_demo_run
 from services.direct_code_path import complete_direct_code_session_for_submission
 from services.learning_capture import (
+    claim_failed_submission,
     claim_submission_evaluation,
     fail_unstarted_submission_evaluation,
     get_annotation_revision,
@@ -125,7 +126,7 @@ def mark_submission_failed(submission_id: int, message: str) -> None:
     """Mark one submission failed in the already-bound database."""
 
     submission = db.session.get(Submission, submission_id)
-    if submission is None:
+    if submission is None or submission.score is not None:
         return
     submission.status = "failed"
     submission.feedback = message
@@ -245,7 +246,16 @@ def observe_submission_sandbox(submission_id, assignment_id, code, *, run_id, la
         )
         db.session.commit()
         committed_revision_id = revision_id
-        result = run_test_cases(code, cases)
+        for attempt in range(2):
+            try:
+                result = run_test_cases(code, cases)
+            except (OSError, TimeoutError):
+                if attempt:
+                    raise
+                continue
+            if not _infrastructure_failure(result) or attempt:
+                break
+            logger.warning("Retrying unavailable judge submission_id=%s", submission_id)
         _record_sandbox_result(submission_id, run_id, revision_id, result)
         return result
     except Exception as error:
@@ -259,8 +269,177 @@ def observe_submission_sandbox(submission_id, assignment_id, code, *, run_id, la
         raise
 
 
+class JudgeUnavailable(RuntimeError):
+    """No reliable execution result was produced for this submission."""
+
+
+def _infrastructure_failure(result):
+    if result["status"] not in {"passed", "partial", "failed", "compile_error"}:
+        return True
+    if (result.get("compile_error") or "").startswith("编译过程出错"):
+        return True
+    return any(case.get("termination_reason") in {"launch_error", "read_error"}
+               for case in result["details"])
+
+
+def _review_code(evaluate, code, title):
+    score, feedback = evaluate(code, assignment_title=title)
+    feedback = normalize_feedback_text(feedback)
+    structured = code_evaluator.get_last_structured_data()
+    ai_feedback = None
+    if structured:
+        data = normalize_structured_feedback_scores(structured)
+        for field, value in data.items():
+            if isinstance(value, str):
+                data[field] = normalize_feedback_text(value)
+        ai_feedback = json.dumps(data, ensure_ascii=False)
+    elif "【" in feedback or "改进建议" in feedback:
+        ai_feedback = feedback
+    elif "{" in feedback:
+        try:
+            data, _ = json.JSONDecoder().raw_decode(feedback[feedback.index("{"):])
+            if isinstance(data, dict) and data.get("feedback"):
+                ai_feedback = normalize_feedback_text(data["feedback"])
+        except ValueError:
+            pass
+    return _normalise_score(score), feedback, ai_feedback
+
+
+def _save_grade(submission, score, run_id):
+    submission.score = score
+    submission.status = "evaluated"
+    _refresh_assignment_stats(submission.assignment)
+    _refresh_user_stats(submission.student_id)
+    record_submission_event(
+        submission.id, "evaluation_finished", run_id=run_id,
+        status="completed" if run_id == "inline" else "evaluated",
+    )
+    db.session.commit()
+
+
+def _finish_learning(submission, run_id):
+    submission_id = submission.id
+    for attempt in range(2):
+        try:
+            complete_direct_code_session_for_submission(submission)
+            db.session.commit()
+            return
+        except Exception as error:
+            db.session.rollback()
+            logger.warning("Learning update failed submission_id=%s error_type=%s",
+                           submission_id, type(error).__name__)
+            if attempt:
+                record_submission_event(
+                    submission_id, "learning_update", run_id=run_id, status="failed",
+                    error_code="learning_update_failed", details={"error_type": type(error).__name__},
+                )
+                db.session.commit()
+
+
+def grade_claimed_submission(submission, run_id, evaluate, *, demo_run_id=None):
+    """Persist objective results before optional AI feedback and learning updates."""
+    sid = submission.id
+    code = submission.code
+    from flask import current_app
+    from services.llm_client import chat_time_budget
+
+    title = submission.assignment.title
+    deadline = time.monotonic() + current_app.config.get("SUBMISSION_EVALUATION_JOB_TIMEOUT", 300) - 10
+    judge_error = None
+    try:
+        result = observe_submission_sandbox(
+            sid, submission.assignment_id, code, run_id=run_id, language=submission.language,
+        )
+        if result is not None and (
+            _infrastructure_failure(result) or not 0 <= result["passed"] <= result["total"]
+            or not result["total"]
+        ):
+            judge_error = JudgeUnavailable("测试环境暂时不可用")
+    except Exception as error:
+        db.session.rollback()
+        logger.warning("Judge unavailable submission_id=%s error_type=%s", sid, type(error).__name__)
+        result = None
+        judge_error = JudgeUnavailable("测试环境暂时不可用")
+
+    if not _demo_database_is_available(demo_run_id):
+        return
+    if result is not None and judge_error is None:
+        submission.sandbox_status = result["status"]
+        submission.sandbox_passed = result["passed"]
+        submission.sandbox_total = result["total"]
+        submission.sandbox_detail = json.dumps(result["details"], ensure_ascii=False)
+        score = result["passed"] / result["total"] * 100
+        if result["status"] == "compile_error":
+            score = min(score, 20)
+        record_submission_event(sid, "ai_pending", run_id=run_id, status="pending")
+        _save_grade(submission, _normalise_score(score), run_id)
+        _finish_learning(submission, run_id)
+
+    try:
+        with chat_time_budget(max(0, deadline - time.monotonic())):
+            ai_score, feedback, ai_feedback = _review_code(evaluate, code, title)
+    except Exception as error:
+        if not _demo_database_is_available(demo_run_id):
+            return
+        db.session.rollback()
+        record_submission_event(
+            sid, "ai_evaluation", run_id=run_id, status="failed",
+            error_code="ai_evaluation_failed", details={"error_type": type(error).__name__},
+        )
+        db.session.commit()
+        logger.warning("AI evaluation failed submission_id=%s error_type=%s", sid, type(error).__name__)
+        if judge_error:
+            raise judge_error from error
+        if result is None:
+            raise
+        return
+
+    if not _demo_database_is_available(demo_run_id):
+        return
+    submission.feedback = feedback
+    submission.ai_feedback = ai_feedback
+    record_submission_event(sid, "ai_evaluation", run_id=run_id, status="completed")
+    if judge_error:
+        # Preserve comments, but never substitute an AI score for missing tests.
+        submission.ai_feedback = ai_feedback or feedback
+        db.session.commit()
+        raise judge_error
+    if result is None:
+        _save_grade(submission, ai_score, run_id)
+        _finish_learning(submission, run_id)
+    else:
+        db.session.commit()
+
+
+def record_grade_failure(submission_id, run_id, error):
+    """Failure after a committed grade cannot invalidate that grade."""
+    db.session.rollback()
+    submission = db.session.get(Submission, submission_id)
+    if submission is None or submission.score is not None:
+        return False
+    unavailable = isinstance(error, JudgeUnavailable)
+    if unavailable:
+        submission.sandbox_status = "unavailable"
+    record_submission_event(
+        submission_id, "evaluation_finished", run_id=run_id, status="failed",
+        error_code="judge_unavailable" if unavailable else "evaluation_failed",
+        details={"error_type": type(error).__name__},
+    )
+    if unavailable:
+        message = "测试环境暂时不可用，已保留原始提交，待恢复后重新评测。"
+    elif run_id == "inline":
+        from flask import current_app
+        message = "代码评估失败，请稍后重试。"
+        if current_app.config.get("CODESENSE_CONFIG_NAME") != "production":
+            message = f"代码评估失败: {error}"
+    else:
+        message = "后台评测发生严重错误，请稍后重试。"
+    mark_submission_failed(submission_id, message)
+    return True
+
+
 def evaluate_submission_async(
-    app, submission_id, assignment_title, demo_run_id=None, *, run_inline=False
+    app, submission_id, assignment_title, demo_run_id=None, *, run_inline=False, retry_failed=False
 ):
     """异步评测学生提交的代码。
 
@@ -321,99 +500,22 @@ def evaluate_submission_async(
 
                 assignment = db.session.get(Assignment, submission.assignment_id)
                 if assignment is None:
+                    if retry_failed:
+                        return "skipped"
                     raise RuntimeError("提交对应的作业不存在")
 
-                if not claim_submission_evaluation(submission_id, run_id=run_id):
+                claim = claim_failed_submission if retry_failed else claim_submission_evaluation
+                if not claim(submission_id, run_id=run_id):
                     _log_submission_evaluation_event("skipped", submission_id, started_at, reason="already_started")
-                    return
+                    return "skipped"
 
-                code = submission.code
                 student_id = submission.student_id
-
-                print(f"开始后台评估提交 {submission_id}")
-
-                # 1. AI 基础评估。公开体验不接受默认分数，AI 失败必须
-                # 让提交进入 failed，方便前端提示用户重新提交。
-                try:
-                    ai_feedback = None
-                    score, feedback = evaluate_cpp_code(
-                        code, assignment_title=assignment_title
-                    )
-                    score = _normalise_score(score)
-                    feedback = normalize_feedback_text(feedback)
-
-                    structured_data = code_evaluator.get_last_structured_data()
-                    if structured_data:
-                        structured_data = normalize_structured_feedback_scores(
-                            structured_data
-                        )
-                        for field, value in structured_data.items():
-                            if isinstance(value, str):
-                                structured_data[field] = normalize_feedback_text(value)
-                        ai_feedback = json.dumps(structured_data, ensure_ascii=False)
-                    elif isinstance(feedback, str) and (
-                        "【" in feedback or "改进建议" in feedback
-                    ):
-                        ai_feedback = feedback
-                except Exception as ai_error:
-                    print(f"AI 评估过程出错: {type(ai_error).__name__}")
-                    record_submission_event(
-                        submission_id, "ai_evaluation", run_id=run_id, status="failed",
-                        error_code="ai_evaluation_failed",
-                        details={"error_type": type(ai_error).__name__},
-                    )
-                    record_submission_event(
-                        submission_id, "sandbox", run_id=run_id, status="skipped",
-                        error_code="ai_evaluation_failed",
-                    )
-                    db.session.commit()
-                    raise RuntimeError("AI 评测失败，请稍后重试") from ai_error
-                record_submission_event(
-                    submission_id, "ai_evaluation", run_id=run_id, status="completed"
-                )
-                db.session.commit()
-
-                # 2. 沙箱测试用例评判。
-                sandbox_result = None
-                try:
-                    sandbox_result = observe_submission_sandbox(
-                        submission_id, assignment.id, code, run_id=run_id, language=submission.language,
-                    )
-                except Exception as sandbox_error:
-                    db.session.rollback()
-                    print(f"沙箱评判过程出错: {type(sandbox_error).__name__}")
-                    if demo_run_id:
-                        raise RuntimeError("沙箱评测失败，请稍后重试") from sandbox_error
-
+                code = submission.code
+                grade_claimed_submission(submission, run_id, evaluate_cpp_code, demo_run_id=demo_run_id)
                 if not _demo_database_is_available(demo_run_id):
                     return
 
-                submission.score = score
-                submission.feedback = feedback
-                if ai_feedback is not None:
-                    submission.ai_feedback = ai_feedback
-                if sandbox_result is not None:
-                    submission.sandbox_status = sandbox_result["status"]
-                    submission.sandbox_passed = sandbox_result["passed"]
-                    submission.sandbox_total = sandbox_result["total"]
-                    submission.sandbox_detail = json.dumps(
-                        sandbox_result["details"], ensure_ascii=False
-                    )
-                    if sandbox_result["total"] > 0:
-                        final_score = sandbox_result["passed"] / sandbox_result["total"] * 100
-                        if sandbox_result["status"] in {"compile_error", "error"}:
-                            final_score = min(final_score, 20)
-                        submission.score = _normalise_score(final_score)
-
-                # 3. 提交和统计信息均从完整历史重新计算，避免累加种子
-                # 数据时出现重复统计或 100 分制残留。
-                submission.status = "evaluated"
-                complete_direct_code_session_for_submission(submission)
-                _refresh_assignment_stats(assignment)
-                _refresh_user_stats(student_id)
-                db.session.commit()
-
-                # 4. 更新本次提交覆盖的知识点。
+                # 更新本次提交覆盖的知识点。
                 try:
                     from models import AssignmentKnowledgePoint, KnowledgePointScore
                     from services.ai_evaluator import AIEvaluator
@@ -454,11 +556,12 @@ def evaluate_submission_async(
                                     weight=kp_data.get("weight", 1.0),
                                 )
                 except Exception as kp_error:
+                    db.session.rollback()
                     print(f"更新知识点评分失败: {type(kp_error).__name__}")
                     if demo_run_id:
                         raise RuntimeError("知识点画像更新失败，请稍后重试") from kp_error
 
-                # 5. 每次成功提交都让能力分析进入刷新链路；demo run id
+                # 每次成功提交都让能力分析进入刷新链路；demo run id
                 # 必须继续向下传递，异步分析不会误读正式库。
                 try:
                     from tasks.ability_analysis import trigger_analysis_if_needed
@@ -471,6 +574,7 @@ def evaluate_submission_async(
                     )
                     print("已触发能力分析刷新")
                 except Exception as ability_error:
+                    db.session.rollback()
                     print(f"触发能力分析失败: {type(ability_error).__name__}")
                     if demo_run_id:
                         raise RuntimeError("能力分析任务启动失败") from ability_error
@@ -507,10 +611,6 @@ def evaluate_submission_async(
                         user_id=student_id,
                         icon="bi bi-check-circle-fill",
                     )
-                record_submission_event(
-                    submission_id, "evaluation_finished", run_id=run_id, status="evaluated",
-                )
-                db.session.commit()
                 _log_submission_evaluation_event(
                     "finished",
                     submission_id,
@@ -533,17 +633,8 @@ def evaluate_submission_async(
                 if not _demo_database_is_available(demo_run_id):
                     return
                 try:
-                    db.session.rollback()
-                    if db.session.get(Submission, submission_id) is not None:
-                        record_submission_event(
-                            submission_id, "evaluation_finished", run_id=run_id, status="failed",
-                            error_code="evaluation_failed",
-                            details={"error_type": type(error).__name__},
-                        )
-                    mark_submission_failed(
-                        submission_id,
-                        "AI 评测失败，请稍后重试。" if demo_run_id else "后台评测发生严重错误，请稍后重试。",
-                    )
+                    if not record_grade_failure(submission_id, run_id, error):
+                        return "evaluated"
                 except Exception:
                     db.session.rollback()
 

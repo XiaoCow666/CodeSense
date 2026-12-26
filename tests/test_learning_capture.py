@@ -297,6 +297,7 @@ def test_editor_and_submission_api_persist_versioned_records(capture_context, mo
         assert response.status_code == 200, response.json
     with app.app_context():
         first, second = Submission.query.order_by(Submission.id).all()
+        assert (first.score, second.score) == (0, 100)
         turn = AIChatTurn.query.one()
         assert first.attempt_id == second.attempt_id == turn.attempt_id == attempt["attempt_id"]
         assert first.code_version_id == turn.code_version_id != second.code_version_id

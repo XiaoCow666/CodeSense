@@ -20,12 +20,19 @@ def complete_direct_code_session_for_submission(submission) -> bool:
 
     if submission is None or getattr(submission, "status", None) != "evaluated":
         return False
-    learning_session = ThinkingSession.query.filter_by(
+    sessions = ThinkingSession.query.filter_by(
         student_id=submission.student_id,
         assignment_id=submission.assignment_id,
         learning_path=DIRECT_CODE_LEARNING_PATH,
         status="in_progress",
-    ).order_by(ThinkingSession.started_at.desc(), ThinkingSession.id.desc()).with_for_update().first()
+    )
+    if submission.attempt_id is not None:
+        sessions = sessions.filter_by(attempt_id=submission.attempt_id)
+    elif submission.submitted_at:
+        sessions = sessions.filter(ThinkingSession.started_at <= submission.submitted_at)
+    learning_session = sessions.order_by(
+        ThinkingSession.started_at.desc(), ThinkingSession.id.desc()
+    ).with_for_update().first()
     if learning_session is None:
         return False
 

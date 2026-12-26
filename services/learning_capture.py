@@ -444,6 +444,28 @@ def _unstarted_submission_for_update(submission_id):
     return None
 
 
+def claim_failed_submission(submission_id, *, run_id):
+    """Operator-initiated retry of a failed, ungraded row. Keep its complete audit trail."""
+    _begin_sqlite_write()
+    row = Submission.query.filter_by(id=submission_id).populate_existing().with_for_update().first()
+    if row is None or row.status != "failed" or row.score is not None:
+        db.session.rollback()
+        return False
+    record_submission_event(
+        submission_id, "regrade", run_id=run_id, status="requested",
+        details={"previous_status": row.status, "previous_sandbox_status": row.sandbox_status},
+    )
+    row.status = "pending"
+    row.feedback = None
+    row.ai_feedback = None
+    row.sandbox_status = None
+    row.sandbox_passed = row.sandbox_total = 0
+    row.sandbox_detail = None
+    record_submission_event(submission_id, "evaluation_started", run_id=run_id, status="running")
+    db.session.commit()
+    return True
+
+
 def claim_submission_evaluation(submission_id, *, run_id):
     """Allow only one evaluator to start for this submission across processes."""
     claimed = _unstarted_submission_for_update(submission_id) is not None

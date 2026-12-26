@@ -31,9 +31,9 @@ class LLMEvaluator:
         
         # 根据API类型设置默认模型
         if self.api_type == "zhipu":
-            self.model_name = model_name or "glm-4.5-flash"
+            self.model_name = model_name or os.environ.get("ZHIPU_MODEL") or "glm-4.5-flash"
         elif self.api_type == "openai":
-            self.model_name = model_name or "gpt-4-turbo"
+            self.model_name = model_name or os.environ.get("OPENAI_MODEL") or "gpt-4-turbo"
         else:
             raise ValueError(f"不支持的API类型: {api_type}")
         
@@ -197,7 +197,7 @@ class LLMEvaluator:
             (score, feedback, structured_data): 分数(0-5)、反馈文本和结构化数据
         """
         # 获取基本评估
-        score, feedback = self.evaluate_code(code, assignment_title)
+        score, feedback = self.evaluate_code(code, assignment_title, require_result=True)
         
         from services.ai_evaluator import AIEvaluator
 
@@ -218,7 +218,7 @@ class LLMEvaluator:
         
         return score, feedback, structured_data
 
-    def evaluate_code(self, code, assignment_title=None):
+    def evaluate_code(self, code, assignment_title=None, *, require_result=False):
         """
         使用大模型评估代码
         
@@ -282,18 +282,25 @@ class LLMEvaluator:
         
         # 调用不同平台的API
         try:
-            response = self._chat_completions_create(
-                model=self.model_name,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt}
-                ],
-                temperature=0.2 if not self.strict_mode else 0.1,  # 严格模式下温度更低，确保结果更确定
-            )
-            response_text = response.choices[0].message.content
-            
-            # 解析响应
-            score_match = re.search(r'分数：(\d+)', response_text)
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ]
+            for attempt in range(2):
+                response = self._chat_completions_create(
+                    model=self.model_name,
+                    messages=messages,
+                    temperature=0.2 if not self.strict_mode else 0.1,
+                )
+                response_text = response.choices[0].message.content
+                score_match = re.search(r'分数\s*[:：]\s*\**\s*(\d+)', response_text)
+                if not require_result or (score_match and 0 <= int(score_match.group(1)) <= 5):
+                    break
+                if attempt:
+                    raise ValueError("AI 未返回有效总分")
+                messages = [*messages, {
+                    "role": "user", "content": "请按要求重新回答，首行只写分数和数值，例如「分数：3」，下一行开始分析。",
+                }]
             if score_match:
                 score = int(score_match.group(1))
                 # 确保分数在0-5之间
@@ -430,7 +437,8 @@ class LLMEvaluator:
             
         except Exception as e:
             print(f"大模型API调用失败: {type(e).__name__}")
-            # 返回一个默认评分
+            if require_result:
+                raise RuntimeError("代码评分服务暂时不可用") from e
             return 2, "大模型评估失败，请稍后重试"
     
     def evaluate_with_structured_output(self, prompt, task_type):
