@@ -2,11 +2,15 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta
+from unittest.mock import call, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from app import create_app
-from models import Assignment, Class, Submission, User, db
+from models import Assignment, AssignmentThinkingPreset, Class, Submission, User, db
+from services.thinking_preset import apply_generated_preset
+from utils.async_tasks import AsyncTaskManager
 
 
 class QuestionBankFeaturesTestCase(unittest.TestCase):
@@ -170,6 +174,93 @@ class QuestionBankFeaturesTestCase(unittest.TestCase):
         self.assertIn('导出题库', body)
         self.assertIn('bulk-due-date-form', body)
         self.assertIn('bulk-class-form', body)
+        self.assertIn('批量修复学习数据', body)
+        self.assertIn('formaction="/teacher/bulk-repair-presets"', body)
+        self.assertIn('重新生成学习数据', body)
+
+    def test_bulk_repair_targets_only_owned_broken_or_missing_presets(self):
+        self.login_teacher()
+        with self.app.app_context():
+            for aid, status in [(1004, 'failed'), (1005, 'generating'), (1006, 'generating'),
+                                (1007, 'ready'), (1008, 'failed')]:
+                row = Assignment(id=aid, title=str(aid), description='题目', creator_id='teacher_001')
+                preset = AssignmentThinkingPreset(assignment=row, status=status)
+                if aid == 1006:
+                    preset.updated_at = datetime.utcnow() - timedelta(minutes=15)
+                if aid == 1007:
+                    apply_generated_preset(preset, dict(
+                        reference_code='int main(){return 0;}', key_steps=['返回值'],
+                        quiz_steps=[dict(step_id=1, type='fill', question='返回值是什么？',
+                                         correct_answer='0', context_before='return ', context_after=';')],
+                    ))
+                db.session.add(preset)
+            # Legacy data may be marked ready even though it fails current validation.
+            db.session.add(AssignmentThinkingPreset(assignment_id=1002, status='ready', quiz_steps='[]'))
+            db.session.commit()
+
+        with patch('utils.async_tasks.task_manager.is_running', True), patch(
+            'utils.async_tasks.add_generate_preset_task', side_effect=['a', 'b', 'c', None],
+        ) as enqueue:
+            response = self.client.post('/teacher/bulk-repair-presets', data={
+                'assignment_ids': ['1001', '1002', '1003', '1004', '1005', '1006', '1007', '1001', 'bad'],
+                'due_date': '2028-06-02T12:00',
+            }, follow_redirects=True)
+            self.assertEqual(enqueue.call_args_list, [call(1001), call(1002), call(1004), call(1006)])
+        body = response.get_data(as_text=True)
+        self.assertIn('已提交 3 道题', body)
+        self.assertIn('跳过 2 道', body)
+        self.assertIn('1 道题未能加入后台队列', body)
+        with self.app.app_context():
+            self.assertIsNone(db.session.get(Assignment, 1001).due_date)
+            self.assertEqual(Submission.query.count(), 3)
+            self.assertEqual(AssignmentThinkingPreset.query.filter_by(assignment_id=1007).one().status, 'ready')
+
+    def test_single_regeneration_can_refresh_ready_data_with_teacher_confirmation(self):
+        self.login_teacher()
+        with self.app.app_context():
+            preset = AssignmentThinkingPreset(assignment_id=1001)
+            apply_generated_preset(preset, dict(
+                reference_code='int main(){return 0;}', key_steps=['返回值'],
+                quiz_steps=[dict(step_id=1, type='fill', question='返回值是什么？',
+                                 correct_answer='0', context_before='return ', context_after=';')],
+            ))
+            db.session.add(preset)
+            db.session.commit()
+        path = '/thinking/api/retry_preset/1001'
+        self.assertIn(f'action="{path}"', self.client.get('/teacher').get_data(as_text=True))
+        worker = AsyncTaskManager()
+        worker.app = self.app
+        worker.is_running = True
+        with patch('utils.async_tasks.task_manager', worker):
+            response = self.client.post(path, data={'from_teacher_list': '1'})
+            self.assertTrue(response.location.endswith('/teacher'))
+            self.assertEqual(self.client.post('/thinking/api/retry_preset/1003').status_code, 403)
+        self.assertEqual(worker.task_queue.qsize(), 1)
+        task = worker.task_queue.get_nowait()
+        self.assertEqual(task['data'], {'assignment_id': 1001, 'force': True})
+        with patch('utils.thinking_ai.generate_preset', return_value={}) as generate:
+            with self.assertRaises(ValueError):
+                worker._handle_generate_preset(task)
+            generate.assert_called_once()
+        with self.app.app_context():
+            original = AssignmentThinkingPreset.query.one()
+            self.assertEqual(original.status, 'ready')
+            self.assertEqual(original.reference_code, 'int main(){return 0;}')
+
+    def test_bulk_repair_rejects_empty_selection_students_and_stopped_worker(self):
+        with patch('utils.async_tasks.add_generate_preset_task') as enqueue:
+            path = '/teacher/bulk-repair-presets'
+            self.client.post('/login', data={'username': 'student_a1', 'password': 'password123'})
+            with patch('utils.async_tasks.task_manager.is_running', True):
+                self.client.post(path, data={'assignment_ids': '1001'})
+                self.client = self.app.test_client()
+                self.login_teacher()
+                self.client.post(path)
+                self.client.post(path, data={'assignment_ids': '1003'})
+            with patch('utils.async_tasks.task_manager.is_running', False):
+                response = self.client.post(path, data={'assignment_ids': '1001'}, follow_redirects=True)
+                self.assertIn('未能加入后台队列', response.get_data(as_text=True))
+            enqueue.assert_not_called()
 
     def test_teacher_can_bulk_assign_classes_to_owned_questions_only(self):
         with self.app.app_context():

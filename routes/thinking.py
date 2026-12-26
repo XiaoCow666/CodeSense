@@ -17,8 +17,10 @@ from flask import (
     Response,
     abort,
     current_app,
+    flash,
     has_request_context,
     jsonify,
+    redirect,
     render_template,
     request,
     session,
@@ -3518,7 +3520,20 @@ def retry_preset(assignment_id):
         if not can_manage_assignment(assignment, current_user):
             return jsonify({'error': '仅作业负责教师可以重新生成学习数据'}), 403
 
+        from utils.async_tasks import add_generate_preset_task, task_manager
+
         preset = AssignmentThinkingPreset.query.filter_by(assignment_id=assignment_id).first()
+        if request.form.get('from_teacher_list') == '1':
+            # A manual refresh keeps the previous validated version readable
+            # until the worker has validated the replacement.
+            if student_status(preset) == 'generating':
+                flash('学习数据正在生成，请勿重复提交。', 'info')
+            elif task_manager.is_running and add_generate_preset_task(assignment_id, force=True):
+                flash('已提交学习数据生成任务，稍后刷新查看结果。', 'info')
+            else:
+                flash('后台服务未启动或队列已满，请稍后重试。', 'warning')
+            return redirect(url_for('assignments.teacher_assignments'))
+
         if not preset:
             preset = AssignmentThinkingPreset(assignment_id=assignment_id)
             db.session.add(preset)
@@ -3528,7 +3543,6 @@ def retry_preset(assignment_id):
         preset.error_message = None
         db.session.commit()
         
-        from utils.async_tasks import add_generate_preset_task
         if add_generate_preset_task(assignment_id) is None:
             generation_failed(preset)
             db.session.commit()

@@ -344,7 +344,8 @@ class AsyncTaskManager:
                     return
                     
                 preset = AssignmentThinkingPreset.query.filter_by(assignment_id=assignment_id).first()
-                if student_status(preset) == 'ready':
+                already_ready = student_status(preset) == 'ready'
+                if already_ready and not data.get('force'):
                     if self.logger:
                         self.logger.info(f"作业 {assignment_id} 的预设已就绪，跳过后台生成")
                     return
@@ -352,7 +353,9 @@ class AsyncTaskManager:
                     preset = AssignmentThinkingPreset(assignment_id=assignment_id)
                     db.session.add(preset)
                     
-                preset.status = 'generating'
+                if not already_ready:
+                    preset.status = 'generating'
+                    preset.updated_at = datetime.utcnow()
                 db.session.commit()
                 
                 result = generate_preset(
@@ -513,10 +516,11 @@ def add_batch_trend_update(student_ids):
     """添加批量趋势更新任务"""
     return task_manager.add_task('batch_update_trends', student_ids=student_ids)
 
-def add_generate_preset_task(assignment_id):
+def add_generate_preset_task(assignment_id, *, force=False):
     """添加生成引导式学习预设任务"""
     return task_manager.add_task(
         'generate_thinking_preset',
         assignment_id=assignment_id,
+        force=force,
         _dedupe_key=f'preset:{assignment_id}',
     )
