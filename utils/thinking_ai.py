@@ -241,116 +241,42 @@ def generate_preset(assignment_title: str, assignment_description: str) -> Dict:
         raise ValueError("未生成关键知识点")
 
     # Step 2: 生成逐步选择/填空题（阶段二核心数据）
-    quiz_steps_prompt = f"""你是一位编程教育专家。请根据以下 C++ 编程题的标准答案代码，将程序中的核心语句拆解为**逐步选择题或填空题**。
-
-## 核心设计理念
-学生在阶段二需要通过逐步答题来构建完整程序。每道题对应程序中的一条关键语句或代码结构。
-- **选择题（choice）**：适用于有逻辑难度的语句（如循环条件、运算符选择、指针操作等）。需要提供 2~3 个干扰选项。
-- **填空题（fill_blank）**：适用于简单直接的语句（如变量声明、简单输入输出）。给出代码上下文，让学生填写空白部分。
-
-## 拆解规则（极其重要）
-1. **按照代码执行顺序**：从上到下逐行分析，每条核心语句生成一道题。
-2. **忽略全局外壳**：不要为 `#include`、`using namespace std;`、`int main() {{` 和 `return 0; }}` 生成题目，这些作为固定代码框架自动显示。
-3. **每道题只对应一条独立语句**（如一个变量声明、一次输入读取、一个循环头、一行计算等），绝对不要在一个步骤的答案或上下文中塞入多条带分号的独立语句。
-4. **严格限制填空题上下文**：对于填空题（fill_blank），`context_before` 和 `context_after` 仅允许包含**当前这一条待填空语句**的代码片段（例如，若完整语句为 `int n;`，则 `context_before` 可以为 `int `，`context_after` 可以为 `;`）。**绝对禁止**将其它独立的、以分号结尾的语句（如 `cin >> n;`）写进当前题目的上下文。每一行分号语句必须是单独的递增步骤！
-5. **选择题的干扰选项**必须是合理的变体，包含微小逻辑错误（运算符错、边界差1、变量名写反等），不能是明显无关的代码。
-6. **选择题的选项顺序要随机**，正确答案不要总是第一个。
-7. **缩进字段限制**：`indent` 必须是相对于其所在函数内部的**缩进层级数**（整数，如 0 表示顶层无额外缩进，1 表示缩进一个 Tab/4个空格，2 表示缩进两个 Tab/8个空格。绝对不要把空格的数量如 4, 8 等写在这个字段中！）。
-8. 如果程序有辅助函数（如 swap），需要在题目中标注它属于哪个函数（part_name）。
-9. **题目总数一般在 4~10 道之间**，避免过多或过少。
-
-## 每道题需要包含的字段
-请严格以 JSON 数组格式返回，每个元素包含:
-- "step_id": 从1开始递增的整数编号
-- "type": "choice" 或 "fill_blank"
-- "question": 题目描述（中文，简洁明了，如"选择正确的循环终止条件"、"填写变量声明语句"）
-- "correct_answer": choice 为完整选项，fill_blank 只写填入空白的字符。若要求填写整段，前后文均使用空字符串。
-- "options": 选项数组（仅 choice 类型需要，包含正确答案 and 1~2 个干扰项，共 2~3 个选项）
-- "blank_hint": 填空提示（仅 fill_blank 类型需要，如"声明一个整型变量n"）
-- "context_before": 填空题中空白前的代码片段（仅 fill_blank 类型，可为空字符串）
-- "context_after": 填空题中空白后的代码片段（仅 fill_blank 类型，可为空字符串）
-- "code_line": 从参考代码原样复制的完整片段。对 fill_blank，依次拼接 context_before、correct_answer、context_after 必须还原这个片段，不能重复上下文或遗漏运算符。
-- "indent": 该代码行在其所属函数内的缩进深度（相对整数层级，0 = 无额外缩进，1 = 一个 Tab，依次递增）
-- "part_name": 所属函数名称（如 "函数 swap()", "函数 main()"）
-- "part_header": 该函数的开头代码（如 "void swap(int &a, int &b) {{"）
-- "part_footer": 该函数的结尾代码（如 "}}" 或 "    return 0;\\n}}"）
-- "explanation": 如果答错，给出的简短解释（中文，1~2 句话）
-
-## 示例
-对于一段交换两变量的代码：
-```cpp
-void swap(int &a, int &b) {{
-    int temp = a;
-    a = b;
-    b = temp;
-}}
-int main() {{
-    int x, y;
-    cin >> x >> y;
-    swap(x, y);
-    cout << x << " " << y << endl;
-    return 0;
-}}
-```
+    quiz_steps_prompt = f"""按参考 C++ 代码顺序，选 4~6 条关键语句出题，覆盖核心算法与边界处理。跳过头文件、命名空间和函数外壳。
+只返回 JSON 数组，每题包含 step_id、type、question、correct_answer、code_line、indent、part_name、explanation。
+step_id 从 1 递增，indent 为缩进层数，题干与解析各一句。code_line 必须从参考代码复制。
+- choice：options 包含正确答案和 1~2 个干扰项，correct_answer 和 code_line 都等于正确选项。
+- fill_blank：context_before + correct_answer + context_after 必须原样还原 code_line。上下文只含当前语句；填整行时两段上下文均为空。可提供简短 blank_hint。
+- part_header、part_footer 只在同一函数的首题提供。省略无关字段，不要输出代码围栏或额外说明。
 
 期望输出：
-[{{
-    "step_id": 1,
-    "type": "fill_blank",
-    "question": "在swap函数中，声明一个临时变量来保存a的值",
-    "correct_answer": "int temp = a;",
-    "options": [],
-    "blank_hint": "声明一个整型临时变量并赋初值",
-    "context_before": "",
-    "context_after": "",
-    "code_line": "int temp = a;",
-    "indent": 0,
-    "part_name": "函数 swap()",
-    "part_header": "void swap(int &a, int &b) {{",
-    "part_footer": "}}",
-    "explanation": "交换变量需要先用临时变量保存其中一个值"
-}},
-{{
-    "step_id": 2,
-    "type": "choice",
-    "question": "将b的值赋给a，正确的语句是？",
-    "correct_answer": "a = b;",
-    "options": ["a = b;", "b = a;", "temp = b;"],
-    "blank_hint": "",
-    "context_before": "",
-    "context_after": "",
-    "code_line": "a = b;",
-    "indent": 0,
-    "part_name": "函数 swap()",
-    "part_header": "void swap(int &a, int &b) {{",
-    "part_footer": "}}",
-    "explanation": "此时temp已保存了a原来的值，所以应该把b赋给a"
-}}]
+[{{"step_id":1,"type":"fill_blank","question":"填写变量名","correct_answer":"n","context_before":"int ","context_after":";","code_line":"int n;","indent":0,"part_name":"main","part_header":"int main() {{","part_footer":"}}","explanation":"后续需要用 n 保存输入。"}}]
 
 ## 题目信息
-标题：{assignment_title}
-描述：{assignment_description[:500]}
+题目：{assignment_title}
+要求：{assignment_description[:500]}
 
-## 标准答案代码
+参考代码：
 {reference_code}"""
 
     quiz_messages = [
-        {"role": "system", "content": "你是编程教育专家。只返回一个有效 JSON 数组，不要附加解释。每道题必须包含 step_id, type, question, correct_answer, options, blank_hint, context_before, context_after, code_line, indent, part_name, part_header, part_footer, explanation 这些字段。"},
+        {"role": "system", "content": "你是编程教师。只输出一个有效的 JSON 数组。"},
         {"role": "user", "content": quiz_steps_prompt},
     ]
     quiz_response = client.chat(
         quiz_messages,
-        temperature=0.3, max_tokens=3000, request_kind="batch"
+        temperature=0.3, max_tokens=2200, request_kind="batch"
     )
+    if not quiz_response:
+        raise RuntimeError("AI 暂未返回阶段二题目，请稍后重试")
     try:
         result['quiz_steps'] = quiz_items(_parse_json_array(quiz_response), reference_code)
     except ValueError as error:
-        if not quiz_response:
-            raise
         corrected = client.chat(
             quiz_messages + [{"role": "user", "content": f"前一次输出未通过校验：{error}。请重新输出完整 JSON 数组，并逐题核对答案和参考代码。"}],
-            temperature=0.1, max_tokens=3000, request_kind="batch",
+            temperature=0.1, max_tokens=2200, request_kind="batch",
         )
+        if not corrected:
+            raise RuntimeError("AI 暂未返回修正后的阶段二题目，请稍后重试") from error
         result['quiz_steps'] = quiz_items(_parse_json_array(corrected), reference_code)
 
     # 从 quiz_steps 反向生成兼容的 code_blocks 和 noise_blocks 数据（向后兼容）

@@ -590,6 +590,10 @@ class SharedLLMClient:
         self._provider_timeout = _env_float(
             "AI_PROVIDER_TIMEOUT_SECONDS", 30.0, minimum=5.0, maximum=300.0
         )
+        self._batch_provider_timeout = _env_float(
+            "AI_BATCH_PROVIDER_TIMEOUT_SECONDS", max(self._provider_timeout, 60.0),
+            minimum=5.0, maximum=300.0,
+        )
         self._stream_retry_attempts = _env_int(
             "AI_STREAM_RETRY_ATTEMPTS", 1, minimum=1, maximum=6
         )
@@ -1294,8 +1298,12 @@ class SharedLLMClient:
         }
         if stream:
             kwargs["stream"] = True
-        elif _chat_deadline.get() is not None:
-            remaining = _bounded_wait(getattr(self, "_provider_timeout", 30.0))
+        elif request_kind == "batch" or _chat_deadline.get() is not None:
+            timeout = (
+                getattr(self, "_batch_provider_timeout", 60.0) if request_kind == "batch"
+                else getattr(self, "_provider_timeout", 30.0)
+            )
+            remaining = _bounded_wait(timeout)
             if not remaining:
                 raise TimeoutError("AI_CHAT_DEADLINE")
             kwargs["timeout"] = remaining

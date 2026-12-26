@@ -383,6 +383,18 @@ def test_chat_time_budget_is_shared_and_restored(monkeypatch):
     assert "timeout" not in provider.completions.calls[1]
 
 
+def test_batch_timeout_respects_the_active_deadline(monkeypatch):
+    provider = FakeProviderClient(["first", "second"])
+    client = make_client({LLMProvider.ZHIPU: provider})
+    client._batch_provider_timeout = 60
+    monkeypatch.setattr(llm_module.time, "monotonic", lambda: 10.0)
+    assert client.chat([{"role": "user", "content": "batch"}], request_kind="batch") == "first"
+    assert provider.completions.calls[0]["timeout"] == 60
+    with llm_module.chat_time_budget(15):
+        assert client.chat([{"role": "user", "content": "bounded"}], request_kind="batch") == "second"
+    assert provider.completions.calls[1]["timeout"] == 15
+
+
 def test_truncated_grading_response_is_retried_and_never_cached(monkeypatch):
     fake = FakeProviderClient(['{"equivalent": true}', '{"equivalent": false}'])
     client = make_client({LLMProvider.OPENAI: fake})
