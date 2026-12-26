@@ -241,22 +241,19 @@ def generate_preset(assignment_title: str, assignment_description: str) -> Dict:
         raise ValueError("未生成关键知识点")
 
     # Step 2: 生成逐步选择/填空题（阶段二核心数据）
-    quiz_steps_prompt = f"""按参考 C++ 代码顺序，选 4~6 条关键语句出题，覆盖核心算法与边界处理。跳过头文件、命名空间和函数外壳。
-只返回 JSON 数组，每题包含 step_id、type、question、correct_answer、code_line、indent、part_name、explanation。
-step_id 从 1 递增，indent 为缩进层数，题干与解析各一句。code_line 必须从参考代码复制。
-- choice：options 包含正确答案和 1~2 个干扰项，correct_answer 和 code_line 都等于正确选项。
-- fill_blank：优先让学生填写整条语句，correct_answer 与 code_line 完全相同，两段上下文留空。只有题干明确要求补某个局部时，context_before + correct_answer + context_after 才拆成三段，并且拼接后必须原样还原 code_line。
-- part_header、part_footer 只在同一函数的首题提供。省略无关字段，不要输出代码围栏或额外说明。
+    numbered_code = '\n'.join(f'{index}: {line}' for index, line in enumerate(reference_code.splitlines(), 1))
+    quiz_steps_prompt = f"""为参考 C++ 程序出 4~6 道整行填空题。按源码行号递增，选核心计算、循环、条件或输入输出语句。跳过空行、注释、头文件、括号和函数声明。
+只返回 JSON 数组，每题只含 step_id、line、question、explanation。line 是参考代码的行号，step_id 从 1 递增。题干要明确要求填写整条语句，不要直接给答案。解析只写一句。不要复制代码或添加 Markdown。
 
 期望输出：
-[{{"step_id":1,"type":"fill_blank","question":"填写变量名","correct_answer":"n","context_before":"int ","context_after":";","code_line":"int n;","indent":0,"part_name":"main","part_header":"int main() {{","part_footer":"}}","explanation":"后续需要用 n 保存输入。"}}]
+[{{"step_id":1,"line":3,"question":"写出读取整数的语句。","explanation":"读到的数据是算法输入。"}}]
 
 ## 题目信息
 题目：{assignment_title}
 要求：{assignment_description[:500]}
 
 参考代码：
-{reference_code}"""
+{numbered_code}"""
 
     quiz_messages = [
         {"role": "system", "content": "你是编程教师。只输出一个有效的 JSON 数组。"},
@@ -264,7 +261,7 @@ step_id 从 1 递增，indent 为缩进层数，题干与解析各一句。code_
     ]
     quiz_response = client.chat(
         quiz_messages,
-        temperature=0.3, max_tokens=2200, request_kind="batch"
+        temperature=0.3, max_tokens=900, request_kind="batch"
     )
     if not quiz_response:
         raise RuntimeError("AI 暂未返回阶段二题目，请稍后重试")
@@ -273,7 +270,7 @@ step_id 从 1 递增，indent 为缩进层数，题干与解析各一句。code_
     except ValueError as error:
         corrected = client.chat(
             quiz_messages + [{"role": "user", "content": f"前一次输出未通过校验：{error}。请重新输出完整 JSON 数组，并逐题核对答案和参考代码。"}],
-            temperature=0.1, max_tokens=2200, request_kind="batch",
+            temperature=0.1, max_tokens=900, request_kind="batch",
         )
         if not corrected:
             raise RuntimeError("AI 暂未返回修正后的阶段二题目，请稍后重试") from error
@@ -1203,7 +1200,20 @@ def evaluate_feynman_code_fix(buggy_code: str, fixed_code: str,
 
 def _generated_quiz_items(response, reference_code):
     steps = _parse_json_array(response)
+    lines = reference_code.splitlines()
+    selected_lines = set()
     for step in steps:
+        if isinstance(step, dict) and 'line' in step:
+            number = step['line']
+            if type(number) is not int or not 1 <= number <= len(lines) or number in selected_lines:
+                raise ValueError('题目引用了无效或重复的源码行')
+            line = lines[number - 1]
+            source = line.strip()
+            if not source or source.startswith(('#', '//', '/*', 'using ')) or source in {'{', '}', '};'}:
+                raise ValueError('题目必须引用可填写的代码语句')
+            selected_lines.add(number)
+            step.update(type='fill_blank', code_line=source, correct_answer=source,
+                        context_before='', context_after='', indent=(len(line) - len(line.lstrip())) // 4)
         if not isinstance(step, dict) or step.get('type') != 'fill_blank':
             continue
         line = step.get('code_line')

@@ -48,3 +48,12 @@ def test_generated_fill_uses_exact_reference_fragment_and_preserves_context():
     assert step['correct_answer'] == '0'
     assert step['context_before'] == 'return '
     assert step['context_after'] == ';'
+
+
+def test_numbered_quiz_derives_answer_from_source():
+    steps = _generated_quiz_items(
+        '[{"step_id":1,"line":2,"question":"填写返回语句","explanation":"结束程序"}]',
+        'int main() {\n    return 0;\n}',
+    )
+    assert steps[0]['correct_answer'] == steps[0]['code_line'] == 'return 0;'
+    assert steps[0]['indent'] == 1
