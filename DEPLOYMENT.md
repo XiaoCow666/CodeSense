@@ -31,6 +31,8 @@
 
 提交 worker 启动时会实际编译并运行一个内置 C++17 用例。重启后检查 `journalctl -u codesense-submission-worker`，确认本次启动记录了 `Submission judge smoke passed`。该检查同时验证服务配置、镜像、编译和执行权限。`/readyz` 只验证 Web 依赖。也可以在与 worker 相同的账户、环境变量及 systemd 限制下运行 `python -m tasks.submission_worker --check-judge`，退出码为 0 才表示通过。检查只使用固定样例，无需创建作业或提交记录。
 
+使用 systemd `PrivateTmp` 时，为提交 worker 设置一个仅该账户可写、容器运行时可见的 `TMPDIR`。确认该账户拥有独立的 subuid/subgid 范围，用户实例获得 `cpu`、`memory`、`pids` 控制器，并在 worker 环境中配置该用户的运行目录和会话总线。将镜像 ID 配在提交 worker 的专属服务环境中。
+
 ## 2. 首次部署
 
 以下命令以 Ubuntu/Debian 为例：

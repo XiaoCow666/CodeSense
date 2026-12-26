@@ -126,15 +126,15 @@ def test_container_judge_isolates_each_case_and_never_calls_host_compiler(monkey
     assert result["status"] == "partial" and result["passed"] == 1
 
 
-@pytest.mark.parametrize("image", ["gcc:latest", "a" * 64])
-def test_judge_failure_never_falls_back_to_host(monkeypatch, image):
+@pytest.mark.parametrize(("image", "returncode"), [("gcc:latest", 125), ("a" * 64, 125), ("a" * 64, 1)])
+def test_judge_failure_never_falls_back_to_host(monkeypatch, image, returncode):
     app = Flask(__name__)
     app.config.update(LOCAL_CODE_EXECUTION_ENABLED=True, SUBMISSION_JUDGE_IMAGE=image)
     monkeypatch.setattr(sandbox_runner.platform, "system", lambda: "Linux")
     monkeypatch.setattr(os, "geteuid", lambda: 1001, raising=False)
     with app.app_context(), patch.object(sandbox_runner, "_find_compiler") as host, \
             patch.object(sandbox_runner, "_run_bounded_process", return_value={
-                "returncode": 125, "reason": None,
+                "returncode": returncode, "reason": None,
             }) as runner, pytest.raises(OSError):
         sandbox_runner.run_test_cases("source", [{"input_data": "x", "expected_output": "x"}])
     host.assert_not_called()

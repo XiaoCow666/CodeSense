@@ -685,7 +685,10 @@ def _container_process(image, binary, input_data, *, compiling):
         '--entrypoint', '/bin/sh', image.removeprefix('sha256:'),
     ]
     if compiling:
-        command.extend(['-c', 'g++ -x c++ -std=c++17 -O2 -Wall -o /tmp/program - || exit $?; '
+        # The compiler and Podman can both exit 1. Reserve 20 for a source
+        # rejection so a pre-compiler infrastructure failure cannot earn a grade.
+        command.extend(['-c', 'g++ -x c++ -std=c++17 -O2 -Wall -o /tmp/program - || '
+                              '{ test "$?" -eq 1 && exit 20; exit 125; }; '
                               'cat /tmp/program > /solution || exit 125'])
     else:
         # Keep Podman startup errors distinct from a student's exit(125..127).
@@ -704,7 +707,7 @@ def _container_process(image, binary, input_data, *, compiling):
             ['/usr/bin/podman', 'rm', '--force', '--ignore', name], env=env,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True,
         )
-    elif result['returncode'] in {125, 126, 127}:
+    elif (compiling and result['returncode'] not in {0, 20}) or result['returncode'] in {125, 126, 127}:
         raise OSError('Isolated judge could not start')
     return result
 
