@@ -29,6 +29,8 @@
 4. 先在预发布环境核对正确、部分通过、编译错误、超时、AI 不可用和容器不可用的结果。确认评测账户有实际运行权限，按用例数量为 `SUBMISSION_EVALUATION_JOB_TIMEOUT` 留足编译、容器启动和 AI 处理时间。
 5. 经教师确认当前测试用例适用于历史提交后，在相同评测账户和应用环境下执行 `python -m tasks.regrade_submission 提交编号`。仅处理状态为 `failed` 且尚无成绩的单条记录，保留原提交时间、代码和历史事件。已评分或正在评测的记录会跳过。该命令默认加载生产配置，测试时明确指定 `CODESENSE_CONFIG=testing` 并使用独立测试数据库。
 
+提交 worker 启动时会实际编译并运行一个内置 C++17 用例。重启后检查 `journalctl -u codesense-submission-worker`，确认本次启动记录了 `Submission judge smoke passed`。该检查同时验证服务配置、镜像、编译和执行权限。`/readyz` 只验证 Web 依赖。也可以在与 worker 相同的账户、环境变量及 systemd 限制下运行 `python -m tasks.submission_worker --check-judge`，退出码为 0 才表示通过。检查只使用固定样例，无需创建作业或提交记录。
+
 ## 2. 首次部署
 
 以下命令以 Ubuntu/Debian 为例：

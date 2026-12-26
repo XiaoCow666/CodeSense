@@ -92,6 +92,20 @@ def test_worker_entry_disables_web_threads_and_preset_scanner(monkeypatch):
     build.assert_called_once_with(app)
 
 
+def test_judge_smoke_requires_isolated_image_and_a_passing_case():
+    app = Flask(__name__)
+    with patch("utils.sandbox_runner.run_test_cases") as run:
+        assert worker_module.check_judge(app) is False
+        run.assert_not_called()
+
+        app.config["SUBMISSION_JUDGE_IMAGE"] = "a" * 64
+        run.return_value = {"status": "compile_error", "passed": 0}
+        assert worker_module.check_judge(app) is False
+        run.return_value = {"status": "passed", "passed": 1}
+        assert worker_module.check_judge(app) is True
+        assert run.call_args.args[1] == [{"input_data": "41\n", "expected_output": "42\n"}]
+
+
 def test_expired_demo_run_emits_terminal_skipped_event(caplog):
     _require_worker_contract()
     caplog.set_level("INFO")
