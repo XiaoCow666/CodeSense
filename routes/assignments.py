@@ -33,6 +33,7 @@ from utils.access import (
 from utils.code_evaluator import evaluate_cpp_code
 from tasks.submission_tasks import evaluate_submission_async
 from services.demo_database import current_demo_run_id
+from services.thinking_preset import student_status
 from services.demo_experience import ensure_demo_guided_preset, is_demo_guided_assignment
 from services.learning_capture import (
     LearningCaptureConflict,
@@ -1562,8 +1563,16 @@ def teacher_assignments():
                 assigned_to_my_classes.append(cls_name)
         assignment.assigned_to_my_classes = assigned_to_my_classes
 
+    preset_states = {
+        preset.assignment_id: student_status(preset)
+        for preset in AssignmentThinkingPreset.query.filter(
+            AssignmentThinkingPreset.assignment_id.in_(assignment_ids),
+            AssignmentThinkingPreset.status == 'generating',
+        )
+    }
     return render_template(
         'teacher_assignments.html',
+        preset_states=preset_states,
         assignments=teacher_assignments,
         current_time=datetime.utcnow(),
         managed_classes=managed_class_objects,
@@ -1646,6 +1655,48 @@ def export_question_bank():
     )
     response.headers['Content-Disposition'] = 'attachment; filename=question_bank.csv'
     return response
+
+
+@assignments.route('/teacher/bulk-repair-presets', methods=['POST'])
+@login_required
+@teacher_required
+def bulk_repair_presets():
+    """Repair only selected, unusable learning presets owned by this teacher."""
+    from utils.async_tasks import add_generate_preset_task, task_manager
+
+    back = url_for('assignments.teacher_assignments')
+    selected = {value for value in request.form.getlist('assignment_ids', type=int)
+                if 0 < value <= 2147483647}
+    if not selected:
+        flash('请至少选择一道题目。', 'warning')
+        return redirect(back)
+
+    rows = db.session.query(Assignment.id, AssignmentThinkingPreset).outerjoin(
+        AssignmentThinkingPreset, AssignmentThinkingPreset.assignment_id == Assignment.id,
+    ).filter(
+        Assignment.creator_id == current_user.student_id, Assignment.id.in_(selected),
+    ).order_by(Assignment.id).all()
+    if not rows:
+        flash('没有找到您可以修复的作业。', 'warning')
+        return redirect(back)
+
+    # The worker checks readiness again before generating. Leave queued rows
+    # untouched so queue saturation cannot strand a preset in "generating".
+    queued = skipped = failed = 0
+    for assignment_id, preset in rows:
+        if student_status(preset) in ('ready', 'generating'):
+            skipped += 1
+            continue
+        if task_manager.is_running and add_generate_preset_task(assignment_id):
+            queued += 1
+        else:
+            failed += 1
+
+    message = f'已提交 {queued} 道题的学习数据修复任务，跳过 {skipped} 道数据正常或正在生成的题目。'
+    if failed:
+        message += f'另有 {failed} 道题未能加入后台队列，请稍后重试。'
+    flash(message, 'warning' if failed else 'info')
+    return redirect(back)
 
 
 @assignments.route('/teacher/bulk-due-date', methods=['POST'])

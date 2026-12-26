@@ -13,6 +13,7 @@
     }
     .teacher-assignment-actions .btn { width: 100%; white-space: nowrap; }
     .teacher-assignment-actions form { margin: 0; }
+    .teacher-assignment-actions .regenerate-preset { grid-column: 1 / -1; }
     .teacher-assignment-heading {
         display: flex;
         justify-content: space-between;
@@ -356,6 +357,7 @@
         const checkboxes = Array.from(document.querySelectorAll('.assignment-select'));
         const selectedCount = document.getElementById('selected-assignment-count');
         const bulkForm = document.getElementById('bulk-due-date-form');
+        const repairPresets = document.getElementById('bulk-repair-presets');
         const dueDate = document.getElementById('bulk-due-date');
         const bulkClassButton = document.getElementById('open-bulk-class-modal');
         const bulkClassForm = document.getElementById('bulk-class-form');
@@ -365,6 +367,7 @@
 
         function refreshSelectionState() {
             const count = checkboxes.filter(item => item.checked).length;
+            if (repairPresets) repairPresets.disabled = count === 0;
             if (selectedCount) selectedCount.textContent = `已选 ${count} 道题`;
             if (selectAll) {
                 selectAll.checked = checkboxes.length > 0 && count === checkboxes.length;
@@ -446,6 +449,12 @@
                     window.alert('请至少选择一道题目。');
                     return;
                 }
+                if (repairPresets && event.submitter === repairPresets) {
+                    if (!window.confirm(`检查选中的 ${selected.length} 道题并修复学习数据？只修复缺失、生成失败或不完整的数据，跳过正常和正在生成的题目。`)) {
+                        event.preventDefault();
+                    }
+                    return;
+                }
                 if (!clearDueDate && (!dueDate || !dueDate.value)) {
                     event.preventDefault();
                     window.alert('请选择统一的截止时间。');
@@ -515,6 +524,10 @@
                     <button type="button" class="btn btn-outline-primary" id="open-bulk-class-modal"
                         data-bs-toggle="modal" data-bs-target="#bulkClassModal">
                         <i class="bi bi-people"></i> 批量设置班级
+                    </button>
+                    <button type="submit" class="btn btn-outline-primary" id="bulk-repair-presets"
+                        formaction="{{ url_for('assignments.bulk_repair_presets') }}" formnovalidate disabled>
+                        <i class="bi bi-tools"></i> 批量修复学习数据
                     </button>
                     <button type="button" class="btn btn-link btn-sm text-decoration-none" id="toggle-assignment-selection">
                         全选本页
@@ -618,6 +631,16 @@
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <button type="submit" class="btn btn-sm btn-danger">
                             <i class="bi bi-trash"></i> 删除
+                        </button>
+                    </form>
+                    {% set generating = preset_states.get(assignment.id) == 'generating' %}
+                    <form class="regenerate-preset" method="post"
+                        action="{{ url_for('thinking.retry_preset', assignment_id=assignment.id) }}"
+                        onsubmit="return confirm('确定重新生成作业 #{{ assignment.id }} 的学习数据吗？生成成功后将替换该作业的学习内容。');">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <input type="hidden" name="from_teacher_list" value="1">
+                        <button type="submit" class="btn btn-sm btn-outline-primary" {% if generating %}disabled{% endif %}>
+                            <i class="bi bi-arrow-clockwise"></i> {{ '学习数据生成中' if generating else '重新生成学习数据' }}
                         </button>
                     </form>
                 </div>
