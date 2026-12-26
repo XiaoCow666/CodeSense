@@ -68,6 +68,21 @@ def stage2_context(tmp_path, monkeypatch):
         db.drop_all()
 
 
+def test_missing_session_log_returns_json_404(stage2_context):
+    _, client, session_id = stage2_context
+    response = client.get(f"/thinking/api/session/{session_id + 1}/log")
+    assert response.status_code == 404
+    assert response.get_json()["error"] == "学习会话不存在"
+
+
+def test_unsupported_session_log_method_preserves_allow_header(stage2_context):
+    _, client, session_id = stage2_context
+    response = client.post(f"/thinking/api/session/{session_id}/log", json={})
+    assert response.status_code == 405
+    assert response.get_json()["error"] == "method_not_allowed"
+    assert "GET" in response.headers["Allow"].split(", ")
+
+
 @pytest.mark.parametrize("session_updates", INACTIVE_STAGE2_STATES)
 def test_stage2_verify_rejects_inactive_sessions(stage2_context, session_updates):
     app, client, session_id = stage2_context

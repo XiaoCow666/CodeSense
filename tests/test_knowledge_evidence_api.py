@@ -349,4 +349,5 @@ def test_knowledge_quality_snapshot_keeps_admin_boundary(
 
     response = client.get("/api/admin/knowledge-quality")
 
-    assert response.status_code == 302
+    assert response.status_code == 403
+    assert response.get_json()["error"] == "forbidden"

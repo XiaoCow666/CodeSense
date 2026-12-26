@@ -4,7 +4,7 @@
 import hmac
 import os
 from functools import wraps
-from flask import flash, g, redirect, url_for, request
+from flask import flash, g, jsonify, redirect, url_for, request
 from flask_login import current_user, login_required as flask_login_required
 from sqlalchemy import inspect as sqlalchemy_inspect
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -23,6 +23,19 @@ def verify_password(password_hash, password):
 # 注意：不再需要login_required装饰器，直接使用flask_login的login_required
 # 但为了向后兼容，我们保留一个同名的函数
 login_required = flask_login_required
+
+
+def prefers_json_response():
+    return (
+        'api' in request.path.split('/')
+        or request.is_json
+        or request.accept_mimetypes.best_match(['text/html', 'application/json']) == 'application/json'
+    )
+
+
+def api_auth_error(message, status):
+    return jsonify({'error': 'authentication_required' if status == 401 else 'forbidden',
+                    'message': message}), status
 
 
 def _authorization_user():
@@ -78,11 +91,15 @@ def admin_required(f):
         user = _authorization_user()
         # 首先确保用户已登录
         if user is None:
+            if prefers_json_response():
+                return api_auth_error('请先登录', 401)
             flash('请先登录')
             return redirect(url_for('auth.login'))
         
         # 检查是否是管理员
         if not user.is_admin:
+            if prefers_json_response():
+                return api_auth_error('需要管理员权限', 403)
             flash('需要管理员权限')
             return redirect(url_for('main.home'))
         return f(*args, **kwargs)
@@ -121,10 +138,14 @@ def admin_or_teacher_required(f):
     def decorated_function(*args, **kwargs):
         user = _authorization_user()
         if user is None:
+            if prefers_json_response():
+                return api_auth_error('请先登录', 401)
             flash('请先登录', 'warning')
             return redirect(url_for('auth.login', next=request.url))
         
         if not (user.is_admin or user.is_teacher):
+            if prefers_json_response():
+                return api_auth_error('需要管理员或教师权限', 403)
             flash('您没有权限访问此页面', 'danger')
             return redirect(url_for('main.home'))
         return f(*args, **kwargs)
@@ -136,11 +157,15 @@ def teacher_required(f):
     def decorated_function(*args, **kwargs):
         user = _authorization_user()
         if user is None:
+            if prefers_json_response():
+                return api_auth_error('请先登录', 401)
             flash('请先登录', 'warning')
             return redirect(url_for('auth.login', next=request.url))
         
         # 允许教师和管理员访问
         if not (user.is_teacher or user.is_admin):
+            if prefers_json_response():
+                return api_auth_error('需要教师权限', 403)
             flash('您没有权限访问此页面，需要教师身份', 'danger')
             return redirect(url_for('main.home'))
         return f(*args, **kwargs)
@@ -153,10 +178,14 @@ def student_required(f):
     def decorated_function(*args, **kwargs):
         user = _authorization_user()
         if user is None:
+            if prefers_json_response():
+                return api_auth_error('请先登录', 401)
             flash('请先登录', 'warning')
             return redirect(url_for('auth.login', next=request.url))
 
         if getattr(user, 'usertype', None) != '学生':
+            if prefers_json_response():
+                return api_auth_error('该功能仅对学生账号开放', 403)
             flash('该功能仅对学生账号开放', 'danger')
             return redirect(url_for('main.home'))
         return f(*args, **kwargs)

@@ -3577,8 +3577,9 @@ def get_session_status(session_id):
 def get_session_log(session_id):
     """获取学习会话日志（老师/管理员用）"""
     try:
-        ts = ThinkingSession.query.get_or_404(session_id)
-
+        ts = db.session.get(ThinkingSession, session_id)
+        if ts is None:
+            return jsonify({'error': '学习会话不存在'}), 404
         if not can_access_thinking_session(ts, current_user):
             return jsonify({'error': '无权查看'}), 403
 

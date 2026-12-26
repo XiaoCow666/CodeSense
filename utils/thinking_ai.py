@@ -230,7 +230,11 @@ def generate_preset(assignment_title: str, assignment_description: str) -> Dict:
     )
     
     summary_data = _parse_json_object(summary_response or '{}')
-    result['algorithm_summary'] = summary_data.get('algorithm_summary', '算法流程：分析题目要求，读取输入，处理逻辑并输出结果。').strip()
+    algorithm_summary = summary_data.get('algorithm_summary')
+    result['algorithm_summary'] = (
+        algorithm_summary.strip() if isinstance(algorithm_summary, str) and algorithm_summary.strip()
+        else '算法流程：分析题目要求，读取输入，处理逻辑并输出结果。'
+    )
     guided_questions = checkpoints(summary_data.get('guided_questions'))
     result['key_steps'] = checkpoints(summary_data.get('key_steps')) or guided_questions
     if not result['key_steps']:
@@ -260,12 +264,12 @@ def generate_preset(assignment_title: str, assignment_description: str) -> Dict:
 - "step_id": 从1开始递增的整数编号
 - "type": "choice" 或 "fill_blank"
 - "question": 题目描述（中文，简洁明了，如"选择正确的循环终止条件"、"填写变量声明语句"）
-- "correct_answer": 正确答案（完整的代码语句字符串）
+- "correct_answer": choice 为完整选项，fill_blank 只写填入空白的字符。若要求填写整段，前后文均使用空字符串。
 - "options": 选项数组（仅 choice 类型需要，包含正确答案 and 1~2 个干扰项，共 2~3 个选项）
 - "blank_hint": 填空提示（仅 fill_blank 类型需要，如"声明一个整型变量n"）
 - "context_before": 填空题中空白前的代码片段（仅 fill_blank 类型，可为空字符串）
 - "context_after": 填空题中空白后的代码片段（仅 fill_blank 类型，可为空字符串）
-- "code_line": 选定正确答案后映射到预览中的完整代码行
+- "code_line": 从参考代码原样复制的完整片段。对 fill_blank，依次拼接 context_before、correct_answer、context_after 必须还原这个片段，不能重复上下文或遗漏运算符。
 - "indent": 该代码行在其所属函数内的缩进深度（相对整数层级，0 = 无额外缩进，1 = 一个 Tab，依次递增）
 - "part_name": 所属函数名称（如 "函数 swap()", "函数 main()"）
 - "part_header": 该函数的开头代码（如 "void swap(int &a, int &b) {{"）
@@ -330,12 +334,24 @@ int main() {{
 ## 标准答案代码
 {reference_code}"""
 
+    quiz_messages = [
+        {"role": "system", "content": "你是编程教育专家。只返回一个有效 JSON 数组，不要附加解释。每道题必须包含 step_id, type, question, correct_answer, options, blank_hint, context_before, context_after, code_line, indent, part_name, part_header, part_footer, explanation 这些字段。"},
+        {"role": "user", "content": quiz_steps_prompt},
+    ]
     quiz_response = client.chat(
-        [{"role": "system", "content": "你是编程教育专家。请严格以JSON数组格式返回逐步选择/填空题数据。每道题必须包含 step_id, type, question, correct_answer, options, blank_hint, context_before, context_after, code_line, indent, part_name, part_header, part_footer, explanation 这些字段。"},
-         {"role": "user", "content": quiz_steps_prompt}],
+        quiz_messages,
         temperature=0.3, max_tokens=3000, request_kind="batch"
     )
-    result['quiz_steps'] = quiz_items(_parse_json_array(quiz_response, default=[]), reference_code)
+    try:
+        result['quiz_steps'] = quiz_items(_parse_json_array(quiz_response), reference_code)
+    except ValueError as error:
+        if not quiz_response:
+            raise
+        corrected = client.chat(
+            quiz_messages + [{"role": "user", "content": f"前一次输出未通过校验：{error}。请重新输出完整 JSON 数组，并逐题核对答案和参考代码。"}],
+            temperature=0.1, max_tokens=3000, request_kind="batch",
+        )
+        result['quiz_steps'] = quiz_items(_parse_json_array(corrected), reference_code)
 
     # 从 quiz_steps 反向生成兼容的 code_blocks 和 noise_blocks 数据（向后兼容）
     code_blocks = []
@@ -1131,15 +1147,22 @@ def student_agent_write_code(assignment_title: str, key_steps: List[str],
         temperature=0.6, max_tokens=2000, request_kind="stage3"
     )
 
-    try:
-        data = _parse_json_object(response)
-        return {
-            'buggy_code': data.get('buggy_code', ''),
-            'bugs': data.get('bugs', []),
-            'message': data.get('message', '我写了一份代码，老师说不太对，你能帮我看看哪里出了问题吗？')
-        }
-    except Exception:
+    data = _parse_json_object(response)
+    code = data.get('buggy_code')
+    bugs = data.get('bugs')
+    if (not isinstance(code, str) or not code.strip()
+            or comparison_key(code) == comparison_key(reference_code)
+            or not isinstance(bugs, list) or not 1 <= len(bugs) <= 2
+            or any(not isinstance(bug, dict) or not isinstance(bug.get('description'), str)
+                   or not bug['description'].strip() for bug in bugs)):
         return _deterministic_buggy_attempt(reference_code)
+    message = data.get('message')
+    return {
+        'buggy_code': code,
+        'bugs': bugs,
+        'message': message if isinstance(message, str) and message.strip()
+        else '我写了一份代码，老师说不太对，你能帮我看看哪里出了问题吗？',
+    }
 
 
 def _deterministic_buggy_attempt(reference_code: str) -> Dict:
@@ -1254,51 +1277,27 @@ def evaluate_feynman_code_fix(buggy_code: str, fixed_code: str,
 
 def _parse_json_array(text: str, default: list = None) -> list:
     """从AI响应中安全提取JSON数组"""
-    if not text:
-        return default or []
-    try:
-        # 尝试直接解析
-        return json.loads(text)
-    except (json.JSONDecodeError, TypeError):
-        pass
-    try:
-        # 尝试从markdown代码块中提取
-        match = re.search(r'```(?:json)?\s*\n([\s\S]*?)\n```', text)
-        if match:
-            return json.loads(match.group(1))
-    except (json.JSONDecodeError, TypeError):
-        pass
-    try:
-        # 尝试查找JSON数组
-        match = re.search(r'\[[\s\S]*\]', text)
-        if match:
-            return json.loads(match.group(0))
-    except (json.JSONDecodeError, TypeError):
-        pass
-    return default or []
+    return _parse_json_container(text, list, default)
 
 
 def _parse_json_object(text: str, default: dict = None) -> dict:
     """从AI响应中安全提取JSON对象"""
-    if not text:
-        return default or {}
+    return _parse_json_container(text, dict, default)
+
+
+def _parse_json_container(text, expected_type, default):
+    fallback = default if isinstance(default, expected_type) else expected_type()
+    if not isinstance(text, str):
+        return fallback
+    payload = text.strip()
+    fenced = re.fullmatch(r'```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```', payload, re.IGNORECASE)
+    if fenced:
+        payload = fenced.group(1)
     try:
-        return json.loads(text)
-    except (json.JSONDecodeError, TypeError):
-        pass
-    try:
-        match = re.search(r'```(?:json)?\s*\n([\s\S]*?)\n```', text)
-        if match:
-            return json.loads(match.group(1))
-    except (json.JSONDecodeError, TypeError):
-        pass
-    try:
-        match = re.search(r'\{[\s\S]*\}', text)
-        if match:
-            return json.loads(match.group(0))
-    except (json.JSONDecodeError, TypeError):
-        pass
-    return default or {}
+        value = json.loads(payload)
+    except json.JSONDecodeError:
+        return fallback
+    return value if isinstance(value, expected_type) else fallback
 
 
 def check_quiz_equivalence(student_answer: str, correct_answer: str, question: str, reference_code: str,

@@ -515,7 +515,9 @@ def test_action_center_routes_require_login_and_return_no_store_json(action_cent
     app, ids = action_center_context
     client = app.test_client()
     assert client.get("/action-center").status_code in {302, 303}
-    assert client.get("/api/action-center").status_code in {302, 303}
+    unauthorized = client.get("/api/action-center")
+    assert unauthorized.status_code == 401
+    assert unauthorized.get_json()["error"] == "authentication_required"
 
     _login(client, ids["student"])
     page = client.get("/action-center")

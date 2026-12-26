@@ -585,6 +585,16 @@ def create_app(config_name='default'):
     login_manager.init_app(app)
     login_manager.login_view = 'auth.login'  # 设置登录视图的端点
     login_manager.login_message = '请先登录以访问此页面'  # 设置登录提示消息
+
+    from flask_login.utils import login_url
+    from utils.auth import api_auth_error, prefers_json_response
+
+    @login_manager.unauthorized_handler
+    def handle_login_required():
+        if prefers_json_response():
+            return api_auth_error('请先登录', 401)
+        flash(login_manager.login_message, login_manager.login_message_category)
+        return redirect(login_url(login_manager.login_view, request.url))
     
     # 定义用户加载函数
     @login_manager.user_loader
@@ -620,12 +630,7 @@ def create_app(config_name='default'):
     def request_prefers_json_error():
         """Return whether the client expects a machine-readable error."""
 
-        if request.path.startswith('/api/'):
-            return True
-        return (
-            request.accept_mimetypes.accept_json
-            and not request.accept_mimetypes.accept_html
-        )
+        return prefers_json_response()
 
     def error_request_id():
         return getattr(g, 'codesense_request_id', None) or str(uuid.uuid4())
@@ -674,18 +679,21 @@ def create_app(config_name='default'):
 
     @app.errorhandler(405)
     def handle_method_not_allowed(error):
-        del error
         request_id = error_request_id()
         if request_prefers_json_error():
-            return error_json(405, 'method_not_allowed', '请求方法不被支持')
-        return render_template(
-            '404.html',
-            title='请求方法不可用',
-            heading='这个操作暂时不可用',
-            message='请返回上一页，或通过反馈中心告诉我们你刚才进行了什么操作。',
-            request_id=request_id,
-            from_page=request.path,
-        ), 405
+            response = app.make_response(error_json(405, 'method_not_allowed', '请求方法不被支持'))
+        else:
+            response = app.make_response((render_template(
+                '404.html',
+                title='请求方法不可用',
+                heading='这个操作暂时不可用',
+                message='请返回上一页，或通过反馈中心告诉我们你刚才进行了什么操作。',
+                request_id=request_id,
+                from_page=request.path,
+            ), 405))
+        if error.valid_methods:
+            response.headers['Allow'] = ', '.join(error.valid_methods)
+        return response
 
     @app.errorhandler(500)
     def handle_internal_error(error):
